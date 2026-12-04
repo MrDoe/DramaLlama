@@ -5099,3 +5099,27 @@ body:has(.page--script) .footer {
   color: var(--muted);
   font-size: 12px;
 }
+
+/* Result of "Export to Ardour" on the Cut board. */
+.mt-export {
+  margin: 0 0 10px;
+  padding: 12px 18px;
+  font-size: 12px;
+  line-height: 1.55;
+}
+.mt-export p {
+  margin: 0 0 4px;
+}
+.mt-export code {
+  display: block;
+  overflow-wrap: anywhere;
+  user-select: all;
+  font-family: var(--font-mono);
+}
+.mt-export ul {
+  max-height: 140px;
+  overflow-y: auto;
+  margin: 8px 0 0;
+  padding-left: 18px;
+  color: var(--amber);
+}

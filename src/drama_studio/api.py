@@ -1944,6 +1944,19 @@ def create_app(
         )
         return job.model_dump(mode="json")
 
+    @app.post("/api/projects/{project_id}/export/ardour", status_code=202)
+    def export_ardour_session(project_id: str) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        existing = active_job(project_id, "export.ardour")
+        if existing is not None:
+            return existing.model_dump(mode="json")
+        job = queue.enqueue(
+            "export.ardour",
+            {"project_id": project.id},
+            priority=20,
+        )
+        return job.model_dump(mode="json")
+
     @app.get("/api/stage/capabilities")
     def stage_capabilities() -> dict[str, Any]:
         """What the spatial renderer can do on this machine, plus room presets.

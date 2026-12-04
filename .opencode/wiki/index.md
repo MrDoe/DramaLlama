@@ -7,6 +7,7 @@ Working knowledge for Drama Llama, the local script-to-audio-drama app.
 - [[entities/drama-llama-app]] — product surface, routes, storage, rename notes.
 - [[entities/drama-llama-mascot]] — llogo.png avatar assets, palette, rename boundaries.
 - [[concepts/script-to-stem-pipeline]] — paste → parse → stem → align.
+- [[concepts/ardour-export]] — the Cut board as an editable Ardour 9 session; format facts and traps.
 - [[concepts/cut-board-multitrack]] — shared Cut timeline, script-order clips, WebAudio transport.
 - [[concepts/cut-region-effects]] — per-region fade/speed/pitch/reverb/dereverb DSP and inspector.
 - [[concepts/cut-cues-lanes]] — Music/SFX cue lanes, anchored vs timeline placement, inspector, save-all, unchanged-SFX rule.

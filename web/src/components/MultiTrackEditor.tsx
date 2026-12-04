@@ -5,6 +5,7 @@ import {
   CaretLeft,
   CaretRight,
   CornersOut,
+  Export,
   FloppyDisk,
   MusicNotes,
   Pause,
@@ -22,7 +23,7 @@ import {
 } from "../audio/cues";
 import { SyncEngine, type ScheduleSegment } from "../audio/syncEngine";
 import { computeTimeline, segIdOf, type Cut } from "../audio/timeline";
-import type { Cue, Project, SfxItem, Stem, Take } from "../types";
+import type { Cue, Job, Project, SfxItem, Stem, Take } from "../types";
 import { formatDuration, speakerColor, speakerStyle } from "../utils";
 
 interface Props {
@@ -35,6 +36,42 @@ interface Props {
   /** Scene shown by the Cut board; null means the whole play. */
   scene?: number | null;
   onSceneChange?: (scene: number | null) => void;
+  onExportArdour?: () => void;
+  /** The latest Ardour export of this project, for progress and result. */
+  exportJob?: Job;
+}
+
+/** Where the Ardour export went, and what it could not carry over. */
+function ArdourExportStatus({ job }: { job: Job }) {
+  if (job.status === "failed") {
+    return (
+      <div className="render-error" role="alert">
+        Ardour export failed: {job.error}
+      </div>
+    );
+  }
+  if (job.status !== "succeeded" || !job.result) return null;
+  const folder = String(job.result.display_path);
+  const file = String(job.result.session_file).split("/").pop();
+  const warnings = (job.result.warnings as string[] | undefined) ?? [];
+  return (
+    <section className="panel mt-export" role="status">
+      <p>
+        Ardour session written ({String(job.result.tracks)} tracks,{" "}
+        {String(job.result.regions)} clips). Open this file in Ardour:
+      </p>
+      <code>
+        {folder}/{file}
+      </code>
+      {warnings.length > 0 ? (
+        <ul>
+          {warnings.map((warning, index) => (
+            <li key={index}>{warning}</li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
+  );
 }
 
 /** Minimum waveform height; grows to match the track card on the left. */
@@ -136,6 +173,8 @@ export function MultiTrackEditor({
   onRefresh,
   scene,
   onSceneChange,
+  onExportArdour,
+  exportJob,
 }: Props) {
   const allLines = useMemo(
     () => project.script.scenes.flatMap((s) => s.lines),
@@ -2485,6 +2524,10 @@ export function MultiTrackEditor({
     tracks.filter((t) => dirty[t.stem.id] && !invalidByStem[t.stem.id]).length +
     dirtyCueIds.length;
 
+  // Includes edits that cannot be saved yet: the export reads the saved cuts.
+  const hasUnsavedEdits = dirtyCueIds.length > 0 || Object.values(dirty).some(Boolean);
+  const exporting = exportJob?.status === "queued" || exportJob?.status === "running";
+
   const saveAll = useCallback(async () => {
     if (savingAll || savingCues) return;
     setSavingAll(true);
@@ -2766,8 +2809,26 @@ export function MultiTrackEditor({
             {savingAll || savingCues ? <span className="spinner" /> : <FloppyDisk size={14} />}
             {savingAll || savingCues ? "Saving…" : `Save all (${dirtyCount})`}
           </button>
+          {onExportArdour ? (
+            <button
+              type="button"
+              className="button button-ghost button-sm"
+              disabled={savingAll || savingCues || hasUnsavedEdits || exporting}
+              onClick={onExportArdour}
+              title={
+                hasUnsavedEdits
+                  ? "Save your edits first — the export uses the saved cuts"
+                  : "Write these tracks as a new Ardour 9 session"
+              }
+            >
+              {exporting ? <span className="spinner" /> : <Export size={14} />}
+              {exporting ? "Exporting…" : "Export to Ardour"}
+            </button>
+          ) : null}
         </div>
       </section>
+
+      {exportJob ? <ArdourExportStatus job={exportJob} /> : null}
 
       {alignError ? (
         <div className="render-error" role="alert">

@@ -1022,3 +1022,9 @@ The render queue now has the same Scene dropdown as Cut and Stage, bound to the
 shared selection. It filters the scene cards and limits "Generate all" to the
 visible stems. Verified live: selecting scene 2 left only that scene's cards,
 and Cut's dropdown plus Stage's active tab both followed the selection.
+
+## [2026-12-04] implement | Ardour 9 export
+
+Export to Ardour on the Cut board. Verified by rendering exports of all local
+projects with `ardour9-export` and comparing with their mixes, and by a live
+browser check. Not yet opened in the Ardour GUI.

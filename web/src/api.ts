@@ -364,6 +364,8 @@ export const api = {
     }),
   renderMix: (projectId: string) =>
     request<Job>(`/projects/${projectId}/mix`, { method: "POST" }),
+  exportArdour: (projectId: string) =>
+    request<Job>(`/projects/${projectId}/export/ardour`, { method: "POST" }),
   stageCapabilities: () => request<StageCapabilities>("/stage/capabilities"),
   getStage: (projectId: string) =>
     request<StageResponse>(`/projects/${projectId}/stage`),

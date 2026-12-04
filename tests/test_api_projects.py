@@ -748,3 +748,20 @@ def test_reference_patch_updates_default_transcript(tmp_path):
     assert response.status_code == 200, response.text
     character = response.json()["project"]["script"]["characters"]["MARA"]
     assert character["ref_text"] == "corrected default text"
+
+
+def test_ardour_export_queues_one_job(tmp_path):
+    _app, client = make_client(tmp_path)
+    project = client.post(
+        "/api/projects",
+        json={"title": "Export", "language": "en", "script_text": SCRIPT},
+    ).json()
+
+    first = client.post(f"/api/projects/{project['id']}/export/ardour")
+    again = client.post(f"/api/projects/{project['id']}/export/ardour")
+
+    assert first.status_code == 202
+    assert first.json()["type"] == "export.ardour"
+    assert first.json()["payload"] == {"project_id": project["id"]}
+    assert again.json()["id"] == first.json()["id"]
+    assert client.post("/api/projects/nope/export/ardour").status_code == 404

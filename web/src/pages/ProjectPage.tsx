@@ -2819,6 +2819,17 @@ export function ProjectPage() {
     }
   }, [project, trackJob]);
 
+  const exportArdour = useCallback(async () => {
+    if (!project) return;
+    setError("");
+    try {
+      const job = await api.exportArdour(project.id);
+      trackJob("ardour", job);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not start the Ardour export");
+    }
+  }, [project, trackJob]);
+
   const uploadVoice = useCallback(
     async (speaker: string, file: File, name?: string) => {
       if (!project) return;
@@ -3462,6 +3473,10 @@ export function ProjectPage() {
           onRefresh={() => void refreshProject()}
           scene={selectedScene}
           onSceneChange={setSelectedScene}
+          onExportArdour={() => void exportArdour()}
+          exportJob={
+            jobs["ardour"]?.payload.project_id === project.id ? jobs["ardour"] : undefined
+          }
         />
       ) : activeStep === "stems" ? (
         <RenderBoard

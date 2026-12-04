@@ -13,6 +13,7 @@ from typing import Any
 
 from . import config
 from .aligner import WhisperAligner
+from .ardour_export import export_ardour
 from .config import DATA_DIR, PROJECTS_DIR
 from .cuts import (
     freeze_legacy_cuts,
@@ -1493,6 +1494,18 @@ def mix_project(job: Job, ctx: JobContext) -> dict[str, Any]:
     return result.model_dump(mode="json")
 
 
+def export_ardour_project(job: Job, ctx: JobContext) -> dict[str, Any]:
+    project = _load_project(job.payload["project_id"])
+    directory = _STORE.project_dir(project.id)
+    ctx.progress(0.1, "writing the Ardour session")
+    try:
+        result = export_ardour(project, directory, _SFX.get)
+    except ValueError as exc:
+        raise PermanentJobError(str(exc)) from exc
+    ctx.progress(1.0, "Ardour session ready")
+    return result
+
+
 def mix_preview_scene(job: Job, ctx: JobContext) -> dict[str, Any]:
     """Render one staged scene to an audition file.
 
@@ -1554,6 +1567,7 @@ def default_handlers() -> dict[str, Handler]:
         "stem.realign": realign_stem,
         "suno.generate": suno_generate,
         "mix.render": mix_project,
+        "export.ardour": export_ardour_project,
         "mix.preview_scene": mix_preview_scene,
         "engine.unload": unload_engines,
     }

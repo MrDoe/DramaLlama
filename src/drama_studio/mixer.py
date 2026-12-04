@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 from scipy.signal import butter, fftconvolve, resample_poly, sosfilt
 
-from .models import MixResult, Project
+from .models import AlignedLine, Cue, MixResult, Project
 
 SR = 24000
 TAIL_S = 2.0
@@ -281,24 +282,35 @@ def _write_ambisonic_master(path, bed, stage, sr, spatial_render, block: int = 1
     return f"mix/{path.name}"
 
 
-def build_mix(
+@dataclass
+class PlacedSegment:
+    """One cut region where the mix puts it. `fx` is None for legacy sheets."""
+
+    seg_id: str
+    line_id: str
+    clip_path: Path
+    position_s: float
+    duration_s: float
+    fx: dict | None
+    stem_id: str | None = None
+    segment: AlignedLine | None = None
+
+
+@dataclass
+class Timeline:
+    segments: list[PlacedSegment]
+    line_starts: dict[str, float]
+    scene_end: dict[int, float]
+    total_s: float
+
+
+def plan_timeline(
     project: Project,
     project_dir: Path,
-    sfx_lookup,
-    name: str = "master",
+    warnings: list[str],
     only_scene: int | None = None,
-) -> MixResult:
-    """Assemble the master mix.
-
-    `name` selects the output filenames inside `mix/`; the Stage step uses a
-    per-scene name so a preview never overwrites the real master.
-
-    `only_scene` keeps one scene's segments and rebases them to start at 0.
-    That is what a scene audition needs: the Stage board samples motion paths
-    on a scene-relative clock, so a full-length file would make every scene
-    after the first move at the wrong time.
-    """
-    warnings: list[str] = []
+) -> Timeline:
+    """Where every line clip sits. The mix and the exporters share this."""
     pause = project.settings.pause_ms / 1000.0
     scene_gap = project.settings.scene_gap_ms / 1000.0
     lines = project.script.iter_lines()
@@ -331,15 +343,11 @@ def build_mix(
                         _script_positions.setdefault(seg.line_id, seg.position_s)
         project = _project_view
 
-    line_starts: dict[str, float] = {}
-    scene_end: dict[int, float] = {}
     # Freeform: placement comes from alignment segments when available.
-    # Each entry: (seg_id, line_id, path, position, effects-dict).
     # Effects carry per-region fade/volume/speed/pitch/reverb/dereverb.
-    from .audio import apply_region_effects
-    segments: list[tuple[str, str, Path, float, dict | None]] = []
+    segments: list[PlacedSegment] = []
     if project.alignments:
-        for alignment in project.alignments.values():
+        for stem_id, alignment in project.alignments.items():
             for seg in alignment.lines:
                 seg_id = seg.id or seg.line_id
                 clip_path = project_dir / "lines" / f"{seg_id}.wav"
@@ -363,14 +371,18 @@ def build_mix(
                     "dereverb": bool(seg.dereverb),
                     "enabled": bool(getattr(seg, "enabled", True)),
                 }
-                segments.append((seg_id, seg.line_id, clip_path, float(pos), fx))
+                segments.append(
+                    PlacedSegment(
+                        seg_id, seg.line_id, clip_path, float(pos), 0.0, fx, stem_id, seg
+                    )
+                )
     else:
         # Legacy: script order + cut durations.
-        timeline = 0.0
+        cursor = 0.0
         previous_scene: int | None = None
         for line in lines:
             if previous_scene is not None and line.scene != previous_scene:
-                timeline += scene_gap
+                cursor += scene_gap
             clip_path = project_dir / "lines" / f"{line.id}.wav"
             if clip_path.exists():
                 info = sf.info(str(clip_path))
@@ -378,8 +390,8 @@ def build_mix(
             else:
                 duration = 0.0
                 warnings.append(f"missing line clip for {line.id} ({line.speaker})")
-            segments.append((line.id, line.id, clip_path, timeline, None))
-            timeline += duration + pause
+            segments.append(PlacedSegment(line.id, line.id, clip_path, cursor, 0.0, None))
+            cursor += duration + pause
             previous_scene = line.scene
 
     if only_scene is not None:
@@ -387,62 +399,139 @@ def build_mix(
         # segments and rebase them so sample 0 is the scene's first sound;
         # the Stage transport's playhead is scene-relative.
         scene_line_ids = {line.id for line in lines if line.scene == only_scene}
-        kept = [item for item in segments if item[1] in scene_line_ids]
-        if kept:
-            offset = min(item[3] for item in kept)
-            segments = [
-                (seg_id, line_id, clip_path, pos - offset, fx)
-                for seg_id, line_id, clip_path, pos, fx in kept
-            ]
-        else:
-            segments = []
+        segments = [item for item in segments if item.line_id in scene_line_ids]
+        if segments:
+            offset = min(item.position_s for item in segments)
+            for item in segments:
+                item.position_s -= offset
 
     # line_starts: first segment position per line; scene_end: max end per scene.
     # Stagger same-line segments left-to-right so sub-clips don't overlap
     # (legacy aligned lines for one line share a position).
+    line_starts: dict[str, float] = {}
+    scene_end: dict[int, float] = {}
     _seen_lines: dict[str, float] = {}
-    placed: list[tuple[str, str, Path, float, dict | None]] = []
-    for seg_id, line_id, clip_path, pos, fx in segments:
-        line = line_by_id.get(line_id)
-        rate = max(0.1, float((fx or {}).get("speed", 1.0) or 1.0))
+    max_end = 0.0
+    for item in segments:
+        line = line_by_id.get(item.line_id)
+        rate = max(0.1, float((item.fx or {}).get("speed", 1.0) or 1.0))
         dur = 0.0
-        if clip_path.exists():
+        if item.clip_path.exists():
             try:
-                info = sf.info(str(clip_path))
+                info = sf.info(str(item.clip_path))
                 dur = (float(info.frames) / float(info.samplerate)) / rate
             except Exception:
                 dur = 0.0
         else:
-            warnings.append(f"missing line clip for {line_id} ({line.speaker if line else ''})")
+            warnings.append(
+                f"missing line clip for {item.line_id} ({line.speaker if line else ''})"
+            )
         # For segments beyond the first for this line, shift by the running
         # cursor of previous segments (they belong adjacent, not overlapped).
-        seg_pos = pos
-        if line_id in _seen_lines:
-            seg_pos = max(pos, _seen_lines[line_id])
-        _seen_lines[line_id] = seg_pos + dur
-        placed.append((seg_id, line_id, clip_path, seg_pos, fx))
-        if line_id not in line_starts or seg_pos < line_starts[line_id]:
-            line_starts[line_id] = seg_pos
-        scene = line.scene if line else None
-        if scene is not None:
-            scene_end[scene] = max(scene_end.get(scene, 0.0), seg_pos + dur)
-    segments = placed
+        if item.line_id in _seen_lines:
+            item.position_s = max(item.position_s, _seen_lines[item.line_id])
+        item.duration_s = dur
+        end = item.position_s + dur
+        _seen_lines[item.line_id] = end
+        max_end = max(max_end, end)
+        if item.line_id not in line_starts or item.position_s < line_starts[item.line_id]:
+            line_starts[item.line_id] = item.position_s
+        if line is not None:
+            scene_end[line.scene] = max(scene_end.get(line.scene, 0.0), end)
 
-    max_end = 0.0
-    durations: dict[str, float] = {}
-    for seg_id, line_id, clip_path, pos, fx in segments:
-        rate = max(0.1, float((fx or {}).get("speed", 1.0) or 1.0))
-        dur = 0.0
-        if clip_path.exists():
-            try:
-                info = sf.info(str(clip_path))
-                dur = (float(info.frames) / float(info.samplerate)) / rate
-            except Exception:
-                dur = 0.0
-        durations[seg_id] = dur
-        max_end = max(max_end, pos + dur)
+    total_s = max_end + TAIL_S if segments else TAIL_S
+    return Timeline(segments, line_starts, scene_end, total_s)
 
-    total_s = max_end + TAIL_S if segments else (0.0 + TAIL_S)
+
+def cue_window(cue: Cue, project: Project, timeline: Timeline) -> tuple[float, float]:
+    """(start, limit) of a cue on the timeline; beds and music end at `limit`."""
+    if cue.position_s is not None:
+        # Freeform: the cue's own slot, bounded by its own end or the
+        # timeline. No scene is involved, so a score can span the play and a
+        # bed dragged to the last scene stays where it was put.
+        limit = timeline.total_s
+        if cue.end_s is not None:
+            limit = min(timeline.total_s, float(cue.end_s))
+        return float(cue.position_s), limit
+    anchor = timeline.line_starts.get(cue.anchor_line_id, 0.0) + cue.offset_s
+    scenes = project.script.scenes
+    scene = next(
+        (line.scene for line in project.script.iter_lines() if line.id == cue.anchor_line_id),
+        scenes[-1].id if scenes else 0,
+    )
+    return anchor, timeline.scene_end.get(scene, timeline.total_s)
+
+
+def cue_skip_reason(cue: Cue, anchor: float, limit: float, total_s: float) -> str:
+    """Why a cue cannot be heard.
+
+    A cue that cannot be heard is a mistake the user made, and this used to
+    report a successful mix. The two cases read differently — past the end of
+    the play, versus past the end of the range the cue is allowed to occupy
+    (its scene, when anchored).
+    """
+    if anchor >= total_s:
+        reason = f"it starts at {anchor:.1f}s, after the end of the mix ({total_s:.1f}s)"
+    else:
+        reason = (
+            f"it starts at {anchor:.1f}s, past the end of the "
+            f"{'scene it is anchored to' if cue.position_s is None else 'range it was given'}"
+            f" ({limit:.1f}s)"
+        )
+    return f"cue {cue.name} is not in the mix: {reason}"
+
+
+def load_segment_clip(
+    clip_path: Path, fx: dict | None, sr: int, line_id: str, warnings: list[str]
+) -> np.ndarray:
+    """A line clip as the mix hears it: decoded at `sr` with its effects."""
+    from .audio import apply_region_effects
+
+    clip = _load_audio(clip_path, sr)
+    if fx:
+        try:
+            clip = apply_region_effects(
+                clip, sr,
+                gain_db=float(fx.get("gain_db", 0.0)),
+                fade_in_s=float(fx.get("fade_in_s", 0.0)),
+                fade_out_s=float(fx.get("fade_out_s", 0.0)),
+                speed=float(fx.get("speed", 1.0)),
+                pitch_cents=int(fx.get("pitch_cents", 0)),
+                reverb_mix=float(fx.get("reverb_mix", 0.0)),
+                dereverb=bool(fx.get("dereverb", False)),
+            )
+        except Exception as exc:
+            warnings.append(f"region effects failed for {line_id}: {exc}")
+    return clip
+
+
+def build_mix(
+    project: Project,
+    project_dir: Path,
+    sfx_lookup,
+    name: str = "master",
+    only_scene: int | None = None,
+) -> MixResult:
+    """Assemble the master mix.
+
+    `name` selects the output filenames inside `mix/`; the Stage step uses a
+    per-scene name so a preview never overwrites the real master.
+
+    `only_scene` keeps one scene's segments and rebases them to start at 0.
+    That is what a scene audition needs: the Stage board samples motion paths
+    on a scene-relative clock, so a full-length file would make every scene
+    after the first move at the wrong time.
+    """
+    warnings: list[str] = []
+    lines = project.script.iter_lines()
+    line_by_id = {line.id: line for line in lines}
+    timeline = plan_timeline(project, project_dir, warnings, only_scene)
+    segments = [
+        (seg.seg_id, seg.line_id, seg.clip_path, seg.position_s, seg.fx)
+        for seg in timeline.segments
+    ]
+    durations = {seg.seg_id: seg.duration_s for seg in timeline.segments}
+    total_s = timeline.total_s
 
     # Spatial staging is opt-in per project and per scene. A project with
     # staging enabled but no native renderer falls back to the dry mono mix and
@@ -490,21 +579,7 @@ def build_mix(
             continue
         if fx is not None and not fx.get("enabled", True):
             continue
-        clip = _load_audio(clip_path, sr)
-        if fx:
-            try:
-                clip = apply_region_effects(
-                    clip, sr,
-                    gain_db=float(fx.get("gain_db", 0.0)),
-                    fade_in_s=float(fx.get("fade_in_s", 0.0)),
-                    fade_out_s=float(fx.get("fade_out_s", 0.0)),
-                    speed=float(fx.get("speed", 1.0)),
-                    pitch_cents=int(fx.get("pitch_cents", 0)),
-                    reverb_mix=float(fx.get("reverb_mix", 0.0)),
-                    dereverb=bool(fx.get("dereverb", False)),
-                )
-            except Exception as exc:
-                warnings.append(f"region effects failed for {line_id}: {exc}")
+        clip = load_segment_clip(clip_path, fx, sr, line_id, warnings)
 
         line = line_by_id.get(line_id)
         scene = line.scene if line is not None else None
@@ -563,39 +638,13 @@ def build_mix(
             warnings.append(f"could not decode {cue.name}: {exc}")
             continue
 
-        if cue.position_s is not None:
-            # Freeform: the cue's own slot, bounded by its own end or the
-            # timeline. No scene is involved, so a score can span the play and a
-            # bed dragged to the last scene stays where it was put.
-            anchor = float(cue.position_s)
-            limit = total_s if cue.end_s is None else min(total_s, float(cue.end_s))
-        else:
-            anchor = line_starts.get(cue.anchor_line_id, 0.0) + cue.offset_s
-            limit = scene_end.get(
-                next(
-                    (line.scene for line in lines if line.id == cue.anchor_line_id),
-                    project.script.scenes[-1].id if project.script.scenes else 0,
-                ),
-                total_s,
-            )
+        anchor, limit = cue_window(cue, project, timeline)
         if cue.kind == "one_shot":
             needed = len(source)
         else:
             needed = max(0, int((limit - anchor) * sr))
         if needed <= 0 or anchor >= total_s:
-            # Say so, and say why: a cue that cannot be heard is a mistake the
-            # user made, and this used to report a successful mix. The two cases
-            # read differently — past the end of the play, versus past the end of
-            # the range the cue is allowed to occupy (its scene, when anchored).
-            if anchor >= total_s:
-                reason = f"it starts at {anchor:.1f}s, after the end of the mix ({total_s:.1f}s)"
-            else:
-                reason = (
-                    f"it starts at {anchor:.1f}s, past the end of the "
-                    f"{'scene it is anchored to' if cue.position_s is None else 'range it was given'}"
-                    f" ({limit:.1f}s)"
-                )
-            warnings.append(f"cue {cue.name} is not in the mix: {reason}")
+            warnings.append(cue_skip_reason(cue, anchor, limit, total_s))
             continue
         if cue.kind != "one_shot":
             if cue.loop:

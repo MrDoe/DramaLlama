@@ -315,6 +315,14 @@ observable behavior, not just DOM presence.
   failures. Same seed means byte-identical audio.
 - faster-whisper cannot decode file paths in the `qwen3tts` venv (PyAV
   mismatch): pass 16 kHz arrays, as `WhisperTranscriber` does.
+- **Ardour export** (`ardour_session.py` writes the XML, `ardour_export.py` maps
+  a project onto it). Placement comes from `mixer.plan_timeline`/`cue_window`;
+  change placement there, never in the exporter. Never write a zero-length
+  region: Ardour 9.8 aborts in `Playlist::relayer()`. Regions are `opaque="0"`
+  so overlaps sum like the mix. Verify format changes with
+  `tests/test_ardour_render.py` (renders through `ardour9-export`, which can
+  hang rather than exit on a session it rejects). Where a saved line clip
+  differs from the cut sheet the export follows the sheet and warns.
 
 <!-- BEGIN opencode-rag -->
 ## Code Navigation
