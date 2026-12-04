@@ -100,12 +100,19 @@ class ProjectStore:
         # (Legacy Stem.engine / Character.engine keys from pre-project-level
         # projects are ignored by pydantic's default extra=ignore.)
         from .models import normalize_references
-        from .cuts import normalize_alignment, repair_per_stem_positions
+        from .cuts import (
+            normalize_alignment,
+            repair_missing_estimate_clips,
+            repair_per_stem_positions,
+        )
 
         for stem in project.stems:
             alignment = project.alignments.get(stem.id)
             if alignment is not None:
                 normalize_alignment(alignment, stem.takes)
+        # Imported Suno stems used to get timing estimates but no line clips;
+        # recreate the missing slices so auto-cutting works on older projects.
+        repair_missing_estimate_clips(project, self.project_dir(project_id))
         # Builds before the cut-position fix wrote each stem's own cursor, which
         # put every scene's first line at t=0; clear them so script order rules.
         repair_per_stem_positions(project)

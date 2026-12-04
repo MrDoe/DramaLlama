@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   CheckCircle,
   FileAudio,
@@ -357,6 +357,7 @@ export function VoiceStudio({
   onDesign,
   onUpload,
   onDirection,
+  sunoSlot,
 }: {
   project: Project;
   speaker: string;
@@ -377,6 +378,7 @@ export function VoiceStudio({
   ) => void;
   onUpload: (speaker: string, file: File, name?: string) => void;
   onDirection: (speaker: string, text: string) => Promise<void>;
+  sunoSlot?: ReactNode;
 }) {
   const character = project.script.characters[speaker];
   const engine = projectEngine(project);
@@ -579,6 +581,8 @@ export function VoiceStudio({
             </p>
           </div>
         </div>
+
+        {sunoSlot ?? null}
 
         {isCosyVoice ? null : (
           <div className="voice-direction">

@@ -163,6 +163,19 @@ class FakeBridge:
             raise self.error
         return {"ok": True, "persona": {"id": persona_id, "name": "Heinrich"}}
 
+    def create_persona(self, name, clip_ids, description=""):
+        if self.error:
+            raise self.error
+        return {
+            "ok": True,
+            "persona": {
+                "id": "new-voice",
+                "name": name,
+                "persona_model": "voice_persona",
+                "root_clip_id": clip_ids[0],
+            },
+        }
+
 
 def make_api_client(tmp_path, monkeypatch, bridge):
     from fastapi.testclient import TestClient
@@ -205,6 +218,39 @@ def test_api_suno_persona_detail(tmp_path, monkeypatch):
     response = client.get("/api/suno/personas/v1")
     assert response.status_code == 200
     assert response.json()["persona"]["id"] == "v1"
+
+
+def test_create_persona_from_suno_clip(monkeypatch):
+    seen = {}
+
+    def fake_post(url, json=None, timeout=None):
+        seen["url"] = url
+        seen["json"] = json
+        return FakeResponse(
+            {"ok": True, "persona": {"id": "new-voice", "name": "Mara"}}
+        )
+
+    monkeypatch.setattr("drama_studio.suno.httpx.post", fake_post)
+    data = SunoBridge().create_persona("Mara", ["clip-1"])
+    assert seen["url"].endswith("/personas")
+    assert seen["json"] == {
+        "name": "Mara",
+        "clip_ids": ["clip-1"],
+        "description": "",
+    }
+    assert data["persona"]["id"] == "new-voice"
+
+
+def test_api_creates_suno_voice_from_clip(tmp_path, monkeypatch):
+    client = make_api_client(tmp_path, monkeypatch, FakeBridge())
+    response = client.post(
+        "/api/suno/personas", json={"name": "Mara", "clip_id": "clip-1"}
+    )
+    assert response.status_code == 200
+    persona = response.json()["persona"]
+    assert persona["id"] == "new-voice"
+    assert persona["persona_model"] == "voice_persona"
+    assert client.post("/api/suno/personas", json={"name": "Mara"}).status_code == 400
 
 
 def test_api_character_persona_select_and_clear(tmp_path, monkeypatch):

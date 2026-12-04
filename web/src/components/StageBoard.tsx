@@ -23,6 +23,9 @@ import { speakerColor } from "../utils";
 interface Props {
   project: Project;
   onRefresh: () => void;
+  /** Scene selected in Cut; keeps the 3D board on the same scene. */
+  cutScene?: number | null;
+  onSceneChange?: (scene: number | null) => void;
 }
 
 /** SVG canvas size in units; the room is scaled to fit inside it. */
@@ -84,11 +87,13 @@ function fitToRoom(scene: SceneStage): SceneStage {
   };
 }
 
-export function StageBoard({ project, onRefresh }: Props) {
+export function StageBoard({ project, onRefresh, cutScene, onSceneChange }: Props) {
   const [capabilities, setCapabilities] = useState<StageCapabilities | null>(null);
   const [stage, setStage] = useState<StageProject>(project.stage ?? emptyStage());
   const [sceneSpeakers, setSceneSpeakers] = useState<Record<string, string[]>>({});
-  const [activeScene, setActiveScene] = useState<string | null>(null);
+  const [activeScene, setActiveScene] = useState<string | null>(
+    cutScene == null ? null : String(cutScene),
+  );
   const [selected, setSelected] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -97,6 +102,12 @@ export function StageBoard({ project, onRefresh }: Props) {
   const [previewJob, setPreviewJob] = useState<Job | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [playing, setPlaying] = useState(false);
+
+  // Cut and Stage share the same scene selection: changing it in either
+  // step must leave the 3D board showing that scene.
+  useEffect(() => {
+    if (cutScene != null) setActiveScene(String(cutScene));
+  }, [cutScene]);
   // null means "show resting positions"; a number is the scene clock the board
   // is auditioning, so actor dots follow their paths instead of the end pose.
   const [playhead, setPlayhead] = useState<number | null>(null);
@@ -130,7 +141,10 @@ export function StageBoard({ project, onRefresh }: Props) {
         setStage(result.stage);
         setSceneSpeakers(result.scene_speakers);
         const first = scenes.map((scene) => String(scene.id)).find((key) => result.stage.scenes[key]);
-        setActiveScene(first ?? String(scenes[0]?.id ?? "") ?? null);
+        // A scene chosen in Cut wins; otherwise open the first staged scene.
+        if (cutScene == null) {
+          setActiveScene(first ?? String(scenes[0]?.id ?? "") ?? null);
+        }
         setDirty(false);
       })
       .catch((exc: unknown) => setError(exc instanceof ApiError ? exc.message : "could not load the stage"));
@@ -508,6 +522,7 @@ export function StageBoard({ project, onRefresh }: Props) {
               className={key === sceneKey ? "stage-tab stage-tab--on" : "stage-tab"}
               onClick={() => {
                 setActiveScene(key);
+                onSceneChange?.(Number(key));
                 setSelected(null);
                 setPreviewJob(null);
                 setPreviewUrl(null);

@@ -7,7 +7,7 @@ sourceRefs:
   - src/drama_studio/stems.py
   - src/drama_studio/aligner.py
   - src/drama_studio/handlers.py
-lastReviewed: 2026-11-13
+lastReviewed: 2026-11-27
 ---
 
 # Script-to-stem pipeline
@@ -30,7 +30,10 @@ configured local or hosted model to rewrite any attribution style
 parser over that text and checks every parsed line is a verbatim normalized
 substring of the pasted source. Below 85% coverage it raises `LLMParseError`;
 the API falls back to the deterministic result and records a warning. The gate
-is what stops the model from paraphrasing dialogue.
+is what stops the model from paraphrasing dialogue. Bracket-tagged exports
+(`[Male Voice: …]`, `=== SCENE CHANGE: … ===`) skip the model entirely and are
+normalized deterministically — see
+[[concepts/bracket-script-normalization]].
 
 ## Stems
 
@@ -40,6 +43,14 @@ heading and per-line beats. Existing takes survive a rebuild only when the stem
 text and instruction are unchanged.
 
 ## Alignment
+
+When a Suno take has no isolated vocal (library imports and other full mixes),
+`_estimate_alignment()` assigns word-count-proportional windows with
+`confidence=0.05` and `fallback=True` instead of running Whisper. It still
+slices real `lines/<segment>.wav` clips from the take: the mixer and Cut board
+read those files, so a timing-only estimate makes an imported stem silent.
+Older projects whose estimates never wrote the clips are repaired by
+`cuts.repair_missing_estimate_clips()` on `ProjectStore.get()`.
 
 A stem is one continuous performance. `WhisperAligner` (CPU int8,
 large-v3) produces word timestamps; the vendored `align_cuts()` sequence-matches

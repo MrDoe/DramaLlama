@@ -32,6 +32,9 @@ interface Props {
   onSaveCues?: (cues: Cue[]) => void | Promise<void>;
   onDeleteCue?: (cue: Cue) => void | Promise<void>;
   onRefresh: () => void;
+  /** Scene shown by the Cut board; null means the whole play. */
+  scene?: number | null;
+  onSceneChange?: (scene: number | null) => void;
 }
 
 /** Minimum waveform height; grows to match the track card on the left. */
@@ -131,6 +134,8 @@ export function MultiTrackEditor({
   onSaveCues,
   onDeleteCue,
   onRefresh,
+  scene,
+  onSceneChange,
 }: Props) {
   const allLines = useMemo(
     () => project.script.scenes.flatMap((s) => s.lines),
@@ -369,10 +374,45 @@ export function MultiTrackEditor({
   const lineStarts = timeline.lineStarts;
   const total = timeline.total;
 
+  // Scene filter: a view-only lens over the same cut data. Editing still
+  // writes to the full sheet; only drawing/picking/playback are narrowed.
+  const inScene = useCallback(
+    (cut: Cut) => scene == null || lineById.get(cut.line_id)?.scene === scene,
+    [scene, lineById],
+  );
+  const sceneSpan = useMemo(() => {
+    if (scene == null) return null;
+    let start = Infinity;
+    let end = -Infinity;
+    for (const cuts of Object.values(pending)) {
+      for (const cut of cuts) {
+        if (!inScene(cut)) continue;
+        const slot = slots.get(segIdOf(cut));
+        if (!slot || slot.end <= slot.start) continue;
+        start = Math.min(start, slot.start);
+        end = Math.max(end, slot.end);
+      }
+    }
+    return Number.isFinite(start) && end > start ? { start, end } : null;
+  }, [scene, pending, slots, inScene]);
+
+  useEffect(() => {
+    if (scene == null || !sceneSpan) {
+      if (scene == null) setView(null);
+      return;
+    }
+    const pad = Math.max(0.2, (sceneSpan.end - sceneSpan.start) * 0.05);
+    setView({
+      start: Math.max(0, sceneSpan.start - pad),
+      end: Math.min(total, sceneSpan.end + pad),
+    });
+  }, [scene, sceneSpan, total]);
+
   const schedule = useMemo<ScheduleSegment[]>(() => {
     const segments: ScheduleSegment[] = [];
     for (const stem of project.stems) {
       for (const cut of pending[stem.id] ?? []) {
+        if (!inScene(cut)) continue;
         if (cut.enabled === false) continue; // disabled: dim + silent, slot kept
         const slot = slots.get(segIdOf(cut));
         if (!slot || slot.end <= slot.start) continue;
@@ -396,7 +436,7 @@ export function MultiTrackEditor({
       }
     }
     return segments;
-  }, [project, pending, slots, takeByIdFor]);
+  }, [project, pending, slots, takeByIdFor, inScene]);
 
   const cueDurations = useMemo(() => {
     const durations: Record<string, number> = {};
@@ -1053,6 +1093,7 @@ export function MultiTrackEditor({
       // Split clips (cutting a marked section out) draw as adjacent segments.
       const cuts = pending[stemId] ?? [];
       cuts.forEach((cut, idx) => {
+        if (!inScene(cut)) return;
         const slot = slots.get(segIdOf(cut));
         if (!slot || slot.end <= slot.start) return;
         if (slot.end < start || slot.start > end) return;
@@ -1189,6 +1230,7 @@ export function MultiTrackEditor({
       cueAudio,
       cueSpans,
       selectedCueId,
+      inScene,
     ],
   );
 
@@ -1235,6 +1277,7 @@ export function MultiTrackEditor({
       const cuts = pending[stemId] ?? [];
       const x = clientX - rect.left;
       for (let i = 0; i < cuts.length; i++) {
+        if (!inScene(cuts[i])) continue;
         const slot = slots.get(segIdOf(cuts[i]));
         if (!slot || slot.end <= slot.start) continue;
         const xs = toX(slot.start);
@@ -1244,20 +1287,21 @@ export function MultiTrackEditor({
       }
       return null;
     },
-    [pending, slots, total],
+    [pending, slots, total, inScene],
   );
 
   const findRegion = useCallback(
     (stemId: string, globalT: number) => {
       const cuts = pending[stemId] ?? [];
       for (let i = 0; i < cuts.length; i++) {
+        if (!inScene(cuts[i])) continue;
         const slot = slots.get(segIdOf(cuts[i]));
         if (!slot || slot.end <= slot.start) continue;
         if (globalT >= slot.start && globalT <= slot.end) return i;
       }
       return null;
     },
-    [pending, slots],
+    [pending, slots, inScene],
   );
 
   const commitCuts = useCallback(
@@ -2819,6 +2863,27 @@ export function MultiTrackEditor({
           <span className="mt-time">
             {playhead.toFixed(1)}s / {total.toFixed(1)}s
           </span>
+          <span className="mt-sep" />
+          <label className="mt-scene-label">
+            Scene
+            <select
+              className="input mt-scene-select"
+              value={scene ?? ""}
+              onChange={(event) => {
+                const value = event.target.value;
+                onSceneChange?.(value === "" ? null : Number(value));
+              }}
+              aria-label="Show one scene on the Cut timeline"
+              title="Filter and zoom the timeline to one scene"
+            >
+              <option value="">All scenes</option>
+              {project.script.scenes.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.id} · {item.heading || `Scene ${item.id}`}
+                </option>
+              ))}
+            </select>
+          </label>
           <span className="mt-sep" />
           <div className="mt-zoom" role="group" aria-label="Timeline zoom">
             <button

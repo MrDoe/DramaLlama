@@ -225,6 +225,47 @@ def repair_per_stem_positions(project) -> bool:
     return True
 
 
+def repair_missing_estimate_clips(project, directory: Path) -> bool:
+    """Recreate line clips that old estimated Suno alignments never wrote.
+
+    ``_estimate_alignment`` used to store cut windows without slicing the
+    take, so imported stems had a cut sheet but no ``lines/*.wav`` and the
+    mixer/Cut board stayed silent. Slices are regenerated from the cut's own
+    take (falling back to the selected one) only when the clip is missing.
+    Manual sheets are left alone.
+    """
+    changed = False
+    lines_dir = Path(directory) / "lines"
+    for stem in project.stems:
+        alignment = project.alignments.get(stem.id)
+        if alignment is None or alignment.aligner != "estimate":
+            continue
+        takes = {take.id: take for take in stem.takes}
+        fallback = next((take for take in stem.takes if take.selected), None)
+        for seg in alignment.lines:
+            clip = lines_dir / f"{segment_filename(seg)}.wav"
+            if clip.exists():
+                continue
+            take = takes.get(seg.take_id) or fallback
+            if take is None:
+                continue
+            source = Path(directory) / take.file
+            if not source.exists():
+                continue
+            try:
+                from .audio import read_mono, slice_mono, write_mono
+
+                samples, sample_rate = read_mono(source)
+                segment = slice_mono(samples, sample_rate, seg.start_s, seg.end_s)
+                if segment.size:
+                    write_mono(clip, segment, sample_rate)
+                    changed = True
+            except Exception:
+                # A damaged take must not make the project unreadable.
+                continue
+    return changed
+
+
 def layout_script_order(
     project,
     *,

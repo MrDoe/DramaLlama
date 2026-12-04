@@ -173,6 +173,64 @@ def test_select_take_queues_realign(tmp_path):
     assert selected[0]["id"] == "take-b"
 
 
+def test_suno_voice_switch_forces_realign(tmp_path):
+    app, client = make_client(tmp_path)
+    project = client.post(
+        "/api/projects",
+        json={
+            "title": "Suno switch",
+            "language": "en",
+            "script_text": SCRIPT,
+            "default_engine": "suno",
+        },
+    ).json()
+    project = client.post(f"/api/projects/{project['id']}/stems").json()
+    stored = app.state.store.get(project["id"])
+    stem = stored.stems[0]
+    stored.alignments[stem.id] = AlignmentResult(
+        stem_id=stem.id,
+        aligner="manual",
+        lines=[
+            AlignedLine(
+                id="s1-01",
+                line_id=stem.line_ids[0],
+                take_id="take-a",
+                start_s=0.0,
+                end_s=0.4,
+                position_s=0.0,
+            )
+        ],
+    )
+    stem.takes = [
+        Take(
+            id="take-a",
+            file="audio/takes/a.wav",
+            engine="suno",
+            duration_s=1.0,
+            sample_rate=24000,
+            seed=1,
+            selected=True,
+        ),
+        Take(
+            id="take-b",
+            file="audio/takes/b.wav",
+            engine="suno",
+            duration_s=1.0,
+            sample_rate=24000,
+            seed=2,
+        ),
+    ]
+    app.state.store.save(stored)
+
+    response = client.patch(
+        f"/api/projects/{project['id']}/stems/{stem.id}/take",
+        json={"take_id": "take-b"},
+    )
+    assert response.status_code == 200
+    job = app.state.queue.get(response.json()["job"]["id"])
+    assert job.payload["force"] is True
+
+
 def _cut_project(tmp_path):
     app, client = make_client(tmp_path)
     project = client.post(

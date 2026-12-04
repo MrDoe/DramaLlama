@@ -814,7 +814,12 @@ def render_stem(job: Job, ctx: JobContext) -> dict[str, Any]:
             # so estimate timings by word count and mark them low-confidence.
             ctx.progress(0.78, "estimating line timing (no vocal stem)")
             alignment = _estimate_alignment(
-                stem.id, selected.duration_s, lines, take_id=selected.id
+                stem.id,
+                selected.duration_s,
+                lines,
+                take_id=selected.id,
+                take_path=directory / selected.file,
+                output_dir=directory,
             )
             from .cuts import seed_positions
 
@@ -887,26 +892,46 @@ def _estimate_alignment(
     duration_s: float,
     lines: list[Line],
     take_id: str | None = None,
+    *,
+    take_path: str | Path | None = None,
+    output_dir: str | Path | None = None,
 ) -> AlignmentResult:
     """Proportional timing for audio the aligner cannot trust.
 
     Used when a Suno take is a full mix (vocal separation is a paid feature):
     each line gets a slice of the clip proportional to its word count, with a
     low confidence so the UI flags it as an estimate rather than a cut.
+
+    An estimate is still a cut: when the take and project directory are given,
+    the audio is sliced into ``lines/<line_id>.wav`` just like Whisper does.
+    Without those files the cut sheet exists but the mixer finds no line clips
+    and the stem is silent — the "auto cutting did nothing" symptom on
+    imported Suno stems.
     """
+    audio: tuple[Any, int] | None = None
+    if take_path is not None and output_dir is not None:
+        try:
+            from .audio import read_mono
+
+            audio = read_mono(Path(take_path))
+        except Exception:
+            audio = None
+
     weights = [max(1, len(line.text.split())) for line in lines]
     total = sum(weights) or 1
     cursor = 0.0
     aligned: list[AlignedLine] = []
     for line, weight in zip(lines, weights, strict=False):
         span = duration_s * weight / total
+        start = round(cursor, 2)
+        end = round(cursor + span, 2)
         aligned.append(
             AlignedLine(
                 id=line.id,
                 line_id=line.id,
                 take_id=take_id,
-                start_s=round(cursor, 2),
-                end_s=round(cursor + span, 2),
+                start_s=start,
+                end_s=end,
                 # None, not `cursor`: this is a slice of one take, and the take
                 # is only one speaker's share of one scene. A position here would
                 # be read as a slot on the project timeline and stack the scenes.
@@ -915,6 +940,18 @@ def _estimate_alignment(
                 fallback=True,
             )
         )
+        if audio is not None:
+            from .audio import slice_mono, write_mono
+            from .cuts import safe_filename
+
+            samples, sample_rate = audio
+            segment = slice_mono(samples, sample_rate, start, end)
+            if segment.size:
+                write_mono(
+                    Path(output_dir) / "lines" / f"{safe_filename(line.id)}.wav",
+                    segment,
+                    sample_rate,
+                )
         cursor += span
     return AlignmentResult(stem_id=stem_id, lines=aligned, aligner="estimate")
 
@@ -953,9 +990,17 @@ def realign_stem(job: Job, ctx: JobContext) -> dict[str, Any]:
     if selected is None:
         raise PermanentJobError("stem has no selected take")
     # A queued realign must not clobber newer manual trims: if the cut sheet
-    # became manual (or mixed-take) after the job was queued, keep it.
+    # became manual (or mixed-take) after the job was queued, keep it. A voice
+    # switch in a Suno project queues with force=True: the new take's audio
+    # needs fresh cuts from the main script, so the old sheet must be replaced.
+    forced = bool(job.payload.get("force"))
     existing = project.alignments.get(stem.id)
-    if existing is not None and existing.lines and existing.aligner == "manual":
+    if (
+        not forced
+        and existing is not None
+        and existing.lines
+        and existing.aligner == "manual"
+    ):
         ctx.progress(1.0, "alignment kept (manual edits beat queued realign)")
         return existing.model_dump(mode="json")
     lines = _lines_for_stem(project, stem.line_ids)
@@ -966,7 +1011,12 @@ def realign_stem(job: Job, ctx: JobContext) -> dict[str, Any]:
     if selected.engine == "suno" and not selected.vocal_isolated:
         ctx.progress(0.2, "estimating line timing (no vocal stem)")
         alignment = _estimate_alignment(
-            stem.id, selected.duration_s, lines, take_id=selected.id
+            stem.id,
+            selected.duration_s,
+            lines,
+            take_id=selected.id,
+            take_path=directory / selected.file,
+            output_dir=directory,
         )
         from .cuts import seed_positions
 
@@ -1100,7 +1150,12 @@ def import_suno_take(job: Job, ctx: JobContext) -> dict[str, Any]:
         else:
             ctx.progress(0.8, "estimating line timing (imported Suno mix)")
             alignment = _estimate_alignment(
-                stem.id, duration, lines, take_id=take.id
+                stem.id,
+                duration,
+                lines,
+                take_id=take.id,
+                take_path=wav_path,
+                output_dir=directory,
             )
             from .cuts import seed_positions
 

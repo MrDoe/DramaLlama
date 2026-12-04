@@ -78,6 +78,29 @@ class SunoBridge:
             raise SunoError(data.get("error") or "Suno bridge returned no persona")
         return data
 
+    def create_persona(
+        self, name: str, clip_ids: list[str], description: str = ""
+    ) -> dict[str, Any]:
+        """Create a Suno voice persona from an existing song/track clip."""
+        try:
+            response = httpx.post(
+                f"{self.base_url}/personas",
+                json={
+                    "name": name,
+                    "clip_ids": clip_ids,
+                    "description": description,
+                },
+                timeout=180,
+            )
+        except Exception as exc:
+            raise SunoError(f"Could not create Suno voice: {exc}") from exc
+        data = response.json() if response.content else {}
+        if response.status_code >= 400 or not data.get("ok"):
+            raise SunoError(
+                data.get("error") or f"Suno bridge HTTP {response.status_code}"
+            )
+        return data
+
     # The Suno API refuses `list_library` above 100 clips; the bridge used to
     # forward 500 and answered 502, so the picker never opened at all.
     LIBRARY_MAX = 100

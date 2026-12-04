@@ -26,6 +26,7 @@ import {
 import { api, waitForJob } from "../api";
 import { MultiTrackEditor } from "../components/MultiTrackEditor";
 import { StageBoard } from "../components/StageBoard";
+import { SunoVoicePanel } from "../components/SunoVoicePanel";
 import { VoicesBoard } from "../components/VoicesBoard";
 import type {
   Character,
@@ -141,9 +142,23 @@ function ErrorDialog({
   );
 }
 
-function LineCard({ line }: { line: Line }) {
+function LineCard({
+  line,
+  onReveal,
+}: {
+  line: Line;
+  onReveal?: (line: Line) => void;
+}) {
+  const canReveal = Boolean(onReveal && line.source_index != null);
   return (
-    <div className="line-card">
+    <button
+      type="button"
+      className="line-card"
+      data-link={canReveal ? "true" : undefined}
+      disabled={!canReveal}
+      onClick={() => onReveal?.(line)}
+      title={canReveal ? `Show source line ${line.source_index}` : undefined}
+    >
       <span className="speaker-badge" style={speakerStyle(line.speaker)}>
         {line.speaker}
       </span>
@@ -154,7 +169,7 @@ function LineCard({ line }: { line: Line }) {
         </p>
         {line.direction ? <p className="line-direction">{line.direction}</p> : null}
       </div>
-    </div>
+    </button>
   );
 }
 
@@ -219,132 +234,6 @@ function CoveragePanel({ project }: { project: Project }) {
   );
 }
 
-function SunoPersonaPicker({
-  character,
-  onSelect,
-}: {
-  character: Character;
-  onSelect: (speaker: string, persona: SunoPersona | null) => void;
-}) {
-  const [personas, setPersonas] = useState<SunoPersona[] | null | undefined>(
-    undefined,
-  );
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [previewBusy, setPreviewBusy] = useState(false);
-
-  useEffect(() => {
-    let live = true;
-    api
-      .sunoPersonas()
-      .then((data) => {
-        if (!live) return;
-        const all = [
-          ...(data.own ?? []),
-          ...(data.followed ?? []),
-          ...(data.loved ?? []),
-        ];
-        all.sort((a, b) =>
-          a.persona_model === b.persona_model
-            ? a.name.localeCompare(b.name)
-            : a.persona_model === "voice_persona"
-              ? -1
-              : 1,
-        );
-        setPersonas(all);
-      })
-      .catch(() => {
-        if (live) setPersonas(null);
-      });
-    return () => {
-      live = false;
-    };
-  }, []);
-
-  if (personas === undefined)
-    return <span className="panel-sub">loading voices…</span>;
-  // Bridge offline: hide the picker, the preset voice still renders.
-  if (personas === null) return null;
-
-  const selectedId = character.suno_persona_id ?? "";
-  const selected =
-    personas.find((item) => item.id === character.suno_persona_id) ?? null;
-
-  async function preview(persona: SunoPersona) {
-    if (!persona.id) return;
-    setPreviewBusy(true);
-    try {
-      const data = await api.sunoPersonaClip(persona.id);
-      const clip = (data.persona?.clip ?? {}) as {
-        audio_url?: string;
-        video_url?: string;
-        media_urls?: Array<{ url?: string }>;
-      };
-      const media = Array.isArray(clip.media_urls)
-        ? clip.media_urls[0]?.url
-        : undefined;
-      // Empty strings must fall through (?? does not). Preference: mp4
-      // decodes everywhere with zero server cost; otherwise the transcoded
-      // app preview (persona catalog m4a is AES-encrypted opus that Firefox
-      // cannot demux); raw m4a last (Chrome may still play it).
-      const mp4 = clip.video_url || undefined;
-      const httpAudio =
-        clip.audio_url && !clip.audio_url.includes("/forbidden")
-          ? clip.audio_url
-          : undefined;
-      const proxied = persona.root_clip_id
-        ? api.sunoPreviewUrl(persona.root_clip_id)
-        : undefined;
-      setPreviewUrl(mp4 || proxied || httpAudio || media || null);
-    } catch {
-      setPreviewUrl(null);
-    } finally {
-      setPreviewBusy(false);
-    }
-  }
-
-  return (
-    <div className="persona-picker">
-      <select
-        className="input"
-        value={selectedId}
-        onChange={(event) => {
-          const next =
-            personas.find((item) => item.id === event.target.value) ?? null;
-          setPreviewUrl(null);
-          onSelect(character.id, next);
-        }}
-        aria-label={`Suno voice for ${character.name}`}
-      >
-        <option value="">Preset voice (no persona)</option>
-        {personas.map((persona) => (
-          <option key={persona.id ?? persona.name} value={persona.id ?? ""}>
-            {persona.name} ·{" "}
-            {persona.persona_model === "style_persona" ? "style" : "voice"}
-          </option>
-        ))}
-      </select>
-      {selected?.root_clip_id ? (
-        <button
-          type="button"
-          className="button button-ghost button-sm"
-          onClick={() => void preview(selected)}
-          disabled={previewBusy}
-        >
-          {previewBusy ? "Loading…" : "Preview voice"}
-        </button>
-      ) : null}
-      {previewUrl ? (
-        <audio
-          controls
-          preload="metadata"
-          src={previewUrl}
-          style={{ width: "100%" }}
-        />
-      ) : null}
-    </div>
-  );
-}
-
 function SunoImportRow({
   stem,
   disabled,
@@ -358,9 +247,10 @@ function SunoImportRow({
     undefined,
   );
   const [selectedId, setSelectedId] = useState("");
-  // The full list is unwieldy as a native dropdown: show the 10
-  // latest, with a "show all" entry that loads the rest on demand.
-  const [limit, setLimit] = useState(10);
+  // Show 10 recent clips by default; a search (or "show all") pulls the
+  // full recent library so older tracks can be found quickly.
+  const [showAll, setShowAll] = useState(false);
+  const [query, setQuery] = useState("");
   const [stemsOnly, setStemsOnly] = useState(false);
   const [loading, setLoading] = useState(false);
 
@@ -369,7 +259,7 @@ function SunoImportRow({
     setClips(undefined);
     setLoading(true);
     api
-      .sunoLibrary(limit)
+      .sunoLibrary(showAll ? 500 : 10)
       .then((data) => {
         if (!live) return;
         setClips(data.clips ?? []);
@@ -383,7 +273,19 @@ function SunoImportRow({
     return () => {
       live = false;
     };
-  }, [limit]);
+  }, [showAll]);
+
+  const filteredClips = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    return (clips ?? []).filter((clip) => {
+      if (!clip.id) return false;
+      const label =
+        `${clip.title ?? ""} ${clip.created_at ?? ""} ${clip.status ?? ""}`.toLowerCase();
+      if (term && !label.includes(term)) return false;
+      if (stemsOnly && !/stem|instrumental/i.test(label)) return false;
+      return true;
+    });
+  }, [clips, query, stemsOnly]);
 
   // Bridge offline: hide the picker, rendering still works.
   if (clips === null) return null;
@@ -403,17 +305,62 @@ function SunoImportRow({
     return <span className="panel-sub">no Suno files yet</span>;
   }
 
+  const searching = query.trim().length > 0;
+
   return (
-    <div style={{ marginTop: 3, marginBottom: 10 }}>
-      <div
-        className="render-extract-row"
-        style={{ display: "flex", gap: 8, alignItems: "center" }}
-      >
+    <div className="suno-import">
+      <div className="suno-quicksearch">
+        <MagnifyingGlass size={14} />
+        <input
+          className="input"
+          type="search"
+          value={query}
+          placeholder="Find a Suno track…"
+          aria-label={`Search Suno tracks for ${stem.speaker}`}
+          disabled={disabled || loading}
+          onChange={(event) => {
+            const value = event.target.value;
+            setQuery(value);
+            if (value.trim() && !showAll) setShowAll(true);
+          }}
+        />
+      </div>
+
+      {searching ? (
+        <div className="suno-quickresults" role="listbox" aria-label="Matching Suno tracks">
+          {loading ? <span className="panel-sub">loading library…</span> : null}
+          {filteredClips.slice(0, 8).map((clip) => (
+            <button
+              type="button"
+              role="option"
+              aria-selected={selectedId === clip.id}
+              className={selectedId === clip.id ? "is-selected" : ""}
+              key={clip.id ?? `${clip.title}-${clip.created_at}`}
+              onClick={() => setSelectedId(clip.id ?? "")}
+              disabled={disabled}
+            >
+              <span>
+                {clip.title}
+                {clip.created_at ? ` · ${clip.created_at.slice(0, 10)}` : ""}
+              </span>
+              {clip.duration ? <small>{formatDuration(clip.duration)}</small> : null}
+            </button>
+          ))}
+          {!loading && filteredClips.length === 0 ? (
+            <span className="panel-sub">no matches</span>
+          ) : null}
+          {filteredClips.length > 8 ? (
+            <span className="panel-sub">+ {filteredClips.length - 8} more in the list below</span>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="render-extract-row suno-import-row">
         <select
           value={selectedId}
           onChange={(event) => {
             if (event.target.value === "__more") {
-              setLimit(500);
+              setShowAll(true);
               setSelectedId("");
               return;
             }
@@ -422,24 +369,23 @@ function SunoImportRow({
           disabled={disabled || loading}
           title="Pick one of your recent Suno generations to attach as a take"
           aria-label={`Import Suno file as take for ${stem.speaker}`}
-          style={{ maxWidth: 280, textOverflow: "ellipsis" }}
         >
-          <option value="">{loading ? "Loading…" : "Import from Suno…"}</option>
-          {clips.map((clip) => (
-            <option
-              key={clip.id ?? `${clip.title}-${clip.created_at}`}
-              value={clip.id ?? ""}
-              disabled={!clip.id}
-            >
+          <option value="">
+            {loading
+              ? "Loading…"
+              : searching
+                ? `${filteredClips.length} match${filteredClips.length === 1 ? "" : "es"}`
+                : "Import from Suno…"}
+          </option>
+          {filteredClips.map((clip) => (
+            <option key={clip.id} value={clip.id ?? ""}>
               {clip.title}
               {clip.created_at ? ` · ${clip.created_at.slice(0, 10)}` : ""}
               {clip.duration ? ` · ${formatDuration(clip.duration)}` : ""}
               {clip.status && clip.status !== "complete" ? ` · ${clip.status}` : ""}
             </option>
           ))}
-          {limit < 500 ? (
-            <option value="__more">Show all recent files…</option>
-          ) : null}
+          {!showAll ? <option value="__more">Show all recent files…</option> : null}
         </select>
         <button
           type="button"
@@ -454,7 +400,7 @@ function SunoImportRow({
           Import
         </button>
       </div>
-      <label style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6, fontSize: 12, color: "var(--text-muted)" }}>
+      <label className="suno-stems-only">
         <input
           type="checkbox"
           checked={stemsOnly}
@@ -569,7 +515,7 @@ function SunoStemFields({
         <span className="label">
           Suno voice <span>persona for {character.name}</span>
         </span>
-        <SunoPersonaPicker character={character} onSelect={onSelectPersona} />
+        <SunoVoicePanel character={character} onSelect={onSelectPersona} compact />
       </div>
       <div className="field">
         <label className="label" htmlFor={`suno-title-${stem.id}`}>
@@ -936,6 +882,8 @@ function RenderBoard({
   onExtractStem,
   onImportSuno,
   onRefresh,
+  scene,
+  onSceneChange,
 }: {
   project: Project;
   jobs: Record<string, Job>;
@@ -977,6 +925,9 @@ function RenderBoard({
   onExtractStem: (stem: Stem, method: "demucs" | "suno") => Promise<void>;
   onImportSuno: (stem: Stem, clipId: string) => void;
   onRefresh: () => void;
+  /** Shared with Cut and Stage; filters the render cards by scene. */
+  scene?: number | null;
+  onSceneChange?: (scene: number | null) => void;
 }) {
   const byScene = project.script.scenes
     .map((scene) => ({
@@ -984,6 +935,9 @@ function RenderBoard({
       stems: project.stems.filter((stem) => stem.scene === scene.id),
     }))
     .filter((entry) => entry.stems.length > 0);
+  const visibleByScene =
+    scene == null ? byScene : byScene.filter((entry) => entry.scene.id === scene);
+  const visibleStems = visibleByScene.flatMap((entry) => entry.stems);
 
   const [extractMethods, setExtractMethods] = useState<Record<string, "demucs" | "suno">>({});
   const defaultEngine = projectEngine(project);
@@ -1040,8 +994,8 @@ function RenderBoard({
           <button
             type="button"
             className="button button-primary button-sm"
-            disabled={batch.state === "running" || project.stems.length === 0}
-            onClick={() => onRenderAll(project.stems, false)}
+            disabled={batch.state === "running" || visibleStems.length === 0}
+            onClick={() => onRenderAll(visibleStems, false)}
             title="Render every stem that has no takes yet, one after another"
           >
             {batch.state === "running" ? "Generating…" : "Generate all"}
@@ -1066,19 +1020,39 @@ function RenderBoard({
               Extract all vocals
             </button>
           ) : null}
+          <label className="mt-scene-label">
+            Scene
+            <select
+              className="input mt-scene-select"
+              value={scene ?? ""}
+              onChange={(event) => {
+                const value = event.target.value;
+                onSceneChange?.(value === "" ? null : Number(value));
+              }}
+              aria-label="Show one scene in the render queue"
+              title="Filter the render queue to one scene"
+            >
+              <option value="">All scenes</option>
+              {project.script.scenes.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.id} · {item.heading || `Scene ${item.id}`}
+                </option>
+              ))}
+            </select>
+          </label>
           <button type="button" className="button button-ghost button-sm" onClick={onRefresh}>
             Refresh
           </button>
         </div>
       </section>
 
-      {byScene.length === 0 ? (
+      {visibleByScene.length === 0 ? (
         <div className="empty-list">
           Build stems first, then give each character a voice.
         </div>
       ) : (
         <div className="stems-board">
-          {byScene.map(({ scene, stems }) => (
+          {visibleByScene.map(({ scene, stems }) => (
             <section className="stem-scene" key={scene.id}>
               <div className="scene-head">
                 <span className="scene-number">{String(scene.id).padStart(2, "0")}</span>
@@ -2237,10 +2211,80 @@ export function ProjectPage() {
   const [parsing, setParsing] = useState(false);
   const [llmParsing, setLlmParsing] = useState(false);
   const [llmOutput, setLlmOutput] = useState("");
+  const [softWrap, setSoftWrap] = useState(false);
+  const [mobilePane, setMobilePane] = useState<"source" | "parsed">("source");
+  const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
+  const [parseSeq, setParseSeq] = useState(0);
+  const sourceEditorRef = useRef<HTMLTextAreaElement>(null);
+  const gutterRef = useRef<HTMLDivElement>(null);
+  const errorSummaryRef = useRef<HTMLDivElement>(null);
+
+  const sourceLines = useMemo(() => rawScript.split("\n"), [rawScript]);
+  const parseWarnings = useMemo(
+    () => project?.report?.warnings ?? [],
+    [project?.report],
+  );
+  const sourceWarningLines = useMemo(
+    () =>
+      new Set(
+        parseWarnings
+          .filter((warning) => warning.source_line > 0)
+          .map((warning) => warning.source_line),
+      ),
+    [parseWarnings],
+  );
+
+  const syncGutter = useCallback(() => {
+    if (gutterRef.current && sourceEditorRef.current) {
+      gutterRef.current.scrollTop = sourceEditorRef.current.scrollTop;
+    }
+  }, []);
+
+  // Parsed lines carry their 1-based source line. Selecting that range in the
+  // textarea and scrolling to it makes the source/parse pairing visible.
+  const revealSourceLine = useCallback(
+    (sourceLine: number | null | undefined) => {
+      const editor = sourceEditorRef.current;
+      if (!sourceLine || sourceLine < 1 || !editor) return;
+      const index = Math.min(sourceLine - 1, sourceLines.length - 1);
+      let offset = 0;
+      for (let i = 0; i < index; i += 1) offset += sourceLines[i].length + 1;
+      const length = sourceLines[index]?.length ?? 0;
+      editor.focus();
+      editor.setSelectionRange(offset, offset + length);
+      if (!softWrap) {
+        const lineHeight = parseFloat(getComputedStyle(editor).lineHeight) || 21;
+        editor.scrollTop = Math.max(
+          0,
+          index * lineHeight - editor.clientHeight / 2,
+        );
+        syncGutter();
+      }
+      setMobilePane("source");
+      setHighlightedLine(sourceLine);
+    },
+    [sourceLines, softWrap, syncGutter],
+  );
+
+  useEffect(() => {
+    if (highlightedLine === null) return;
+    const timer = window.setTimeout(() => setHighlightedLine(null), 1800);
+    return () => window.clearTimeout(timer);
+  }, [highlightedLine]);
+
+  useEffect(() => {
+    if (parseSeq > 0 && parseWarnings.length > 0) {
+      errorSummaryRef.current?.focus();
+    }
+  }, [parseSeq, parseWarnings.length]);
+
   const [buildingStems, setBuildingStems] = useState(false);
   const [activeStep, setActiveStep] = useState<
     "script" | "voices" | "stems" | "cut" | "sound" | "stage" | "mix"
   >("script");
+  // Shared between Cut and Stage: the scene being edited in 3D is the scene
+  // the Cut board zooms to, and vice versa. null shows the whole play.
+  const [selectedScene, setSelectedScene] = useState<number | null>(null);
   const [jobs, setJobs] = useState<Record<string, Job>>({});
   const [voicesSpeaker, setVoicesSpeaker] = useState<string | null>(null);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
@@ -2313,6 +2357,7 @@ export function ProjectPage() {
       });
       setProject(updated);
       setRawScript(updated.raw_script);
+      setParseSeq((value) => value + 1);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not parse the script");
     } finally {
@@ -2335,6 +2380,7 @@ export function ProjectPage() {
       setProject(updated);
       setRawScript(updated.raw_script);
       setActiveStep("script");
+      setParseSeq((value) => value + 1);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "LLM parse failed");
     } finally {
@@ -2893,7 +2939,7 @@ export function ProjectPage() {
   const characterCount = Object.keys(project.script.characters).length;
 
   return (
-    <div className={`page${activeStep === "cut" ? " page--cut" : ""}`}>
+    <div className={`page${activeStep === "cut" ? " page--cut" : ""}${activeStep === "script" ? " page--script" : ""}`}>
       <Link to="/" className="back-link">
         <ArrowLeft size={13} />
         Projects
@@ -3023,6 +3069,43 @@ export function ProjectPage() {
             </button>
           );
         })}
+        {activeStep === "script" ? (
+          <div className="script-actionbar">
+            <div className="script-status">
+              {dirty ? (
+                <span className="dirty-dot" />
+              ) : (
+                <CheckCircle size={12} style={{ color: "var(--green)" }} />
+              )}
+              <span>{dirty ? "Unsaved edits" : "Synced"}</span>
+              <span>·</span>
+              <span>{lineCount} lines</span>
+              {report?.method === "llm" ? <span>· llm</span> : null}
+            </div>
+            <div className="script-actions">
+              <button
+                type="button"
+                className="button button-secondary button-sm"
+                onClick={() => void parseWithLLM()}
+                disabled={llmParsing || parsing}
+                title="Use the local LLM for speaker attribution and scene parsing"
+              >
+                {llmParsing ? <span className="spinner" /> : <Sparkle size={14} weight="fill" />}
+                {llmParsing ? "LLM parsing…" : "LLM parse"}
+              </button>
+              <button
+                type="button"
+                className="button button-primary button-sm"
+                onClick={() => void saveAndParse()}
+                disabled={parsing}
+              >
+                {parsing ? <span className="spinner" /> : <MagicWand size={14} weight="fill" />}
+                {parsing ? "Parsing…" : "Save & parse"}
+                <kbd>⌘↵</kbd>
+              </button>
+            </div>
+          </div>
+        ) : null}
       </nav>
 
       {/* <div className="stats-row">
@@ -3051,163 +3134,297 @@ export function ProjectPage() {
       </div> */}
 
       {activeStep === "script" ? (
-        <div className="workspace">
-        <div
-          className="script-toolbar"
-          style={{
-            gridColumn: "1 / -1",
-            display: "flex",
-            justifyContent: "flex-end",
-            gap: 8,
-          }}
-        >
-          <button
-            type="button"
-            className="button button-secondary"
-            onClick={() => void parseWithLLM()}
-            disabled={llmParsing || parsing}
-            title="Use the local LLM for speaker attribution and scene parsing"
-          >
-            {llmParsing ? <span className="spinner" /> : <Sparkle size={16} weight="fill" />}
-            {llmParsing ? "LLM parsing…" : "LLM parse"}
-          </button>
-          <button
-            type="button"
-            className="button button-primary"
-            onClick={() => void saveAndParse()}
-            disabled={parsing}
-          >
-            {parsing ? <span className="spinner" /> : <MagicWand size={16} weight="fill" />}
-            {parsing ? "Parsing…" : "Save & parse"}
-          </button>
-        </div>
-        <section className="panel editor-wrap">
-          <div className="panel-head">
-            <div>
-              <h2 className="panel-title">
-                <FileText size={15} weight="fill" />
-                Source script
-              </h2>
-              <p className="panel-sub">raw text · dialogue is preserved</p>
-            </div>
+        <div className="script-workbench" data-pane={mobilePane}>
+          <div className="script-mobile-tabs" role="tablist" aria-label="Script views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobilePane === "source"}
+              className={mobilePane === "source" ? "is-active" : ""}
+              onClick={() => setMobilePane("source")}
+            >
+              Source
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mobilePane === "parsed"}
+              className={mobilePane === "parsed" ? "is-active" : ""}
+              onClick={() => setMobilePane("parsed")}
+            >
+              Parsed
+            </button>
           </div>
-          <textarea
-            className="raw-editor"
-            value={rawScript}
-            onChange={(event) => setRawScript(event.target.value)}
-            spellCheck={false}
-            aria-label="Source script"
-          />
-          <div className="editor-foot">
-            <span>
-              {dirty ? <span className="dirty-dot" /> : null}
-              {dirty ? "Unsaved edits" : "Synced"}
-            </span>
-            <span>⌘/Ctrl + Enter to parse</span>
-          </div>
-        </section>
 
-        {(llmParsing || llmOutput) ? (
-          <section className="panel">
-            <div className="panel-head">
-              <div>
-                <h2 className="panel-title">
-                  <Sparkle size={15} weight="fill" />
-                  LLM live output
-                </h2>
-                <p className="panel-sub">streaming tokens from the local model</p>
+          <div className="script-split">
+            <section className="panel script-pane script-source">
+              <div className="panel-head">
+                <div>
+                  <h2 className="panel-title">
+                    <FileText size={15} weight="fill" />
+                    Source
+                  </h2>
+                  <p className="panel-sub">raw text · dialogue preserved</p>
+                </div>
+                <div className="panel-actions">
+                  <label className="button button-ghost button-sm" title="Load a .txt or .md script">
+                    Upload
+                    <input
+                      type="file"
+                      accept=".txt,.md,text/plain"
+                      hidden
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (!file) return;
+                        void file.text().then(setRawScript);
+                        event.target.value = "";
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="button button-ghost button-sm"
+                    title="Paste from the clipboard"
+                    onClick={() => {
+                      void navigator.clipboard
+                        .readText()
+                        .then(setRawScript)
+                        .catch(() => setError("Clipboard unavailable; paste into the editor instead"));
+                    }}
+                  >
+                    Paste
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-ghost button-sm"
+                    title="Soft wrap hides line numbers because they can no longer align"
+                    onClick={() => setSoftWrap((value) => !value)}
+                  >
+                    {softWrap ? "Wrap on" : "Wrap off"}
+                  </button>
+                </div>
               </div>
-            </div>
-            <textarea
-              className="raw-editor"
-              value={llmOutput}
-              readOnly
-              spellCheck={false}
-              aria-label="LLM live output"
-              style={{ minHeight: 160 }}
-            />
-          </section>
-        ) : null}
-
-        <section className="panel">
-          <div className="panel-head">
-            <div>
-              <h2 className="panel-title">
-                <ListChecks size={15} weight="fill" />
-                Parsed script
-              </h2>
-              <p className="panel-sub">
-                {lineCount} lines · {report?.unknown_lines ?? 0} unparsed
-              </p>
-            </div>
-            <div className="panel-actions">
-              <button
-                type="button"
-                className="button button-ghost button-sm"
-                onClick={() => void saveAndParse()}
-                disabled={parsing}
-              >
-                Reparse
-              </button>
-              <button
-                type="button"
-                className="button button-secondary button-sm"
-                onClick={() => void buildStems()}
-                disabled={buildingStems || lineCount === 0}
-              >
-                {buildingStems ? <span className="spinner" /> : <UsersThree size={13} />}
-                {buildingStems ? "Building…" : "Stems"}
-              </button>
-            </div>
-          </div>
-
-          <div className="parsed">
-            {project.script.scenes.length === 0 ? (
-              <div className="empty-list">
-                No scenes yet. Paste a script and press <strong>Save &amp; parse</strong>.
-              </div>
-            ) : (
-              project.script.scenes.map((scene) => (
-                <div className="scene-block" key={scene.id}>
-                  <div className="scene-head">
-                    <span className="scene-number">{String(scene.id).padStart(2, "0")}</span>
-                    <span className="scene-heading">{scene.heading || `Scene ${scene.id}`}</span>
-                  </div>
-
-                  {scene.stage_directions.length > 0 ? (
-                    <div className="stage-list">
-                      {scene.stage_directions.map((direction, index) => (
-                        <span className="stage-chip" key={`${scene.id}-${index}`} title={direction}>
-                          <MusicNotes size={9} />
-                          {direction}
+              <div className="script-source-body">
+                {softWrap ? null : (
+                  <div className="script-gutter" ref={gutterRef} aria-hidden="true">
+                    {sourceLines.map((_text, index) => {
+                      const number = index + 1;
+                      return (
+                        <span
+                          key={number}
+                          className={`script-gutter-line${sourceWarningLines.has(number) ? " script-gutter-line--warn" : ""}${highlightedLine === number ? " script-gutter-line--active" : ""}`}
+                        >
+                          {number}
                         </span>
+                      );
+                    })}
+                  </div>
+                )}
+                <textarea
+                  ref={sourceEditorRef}
+                  className="raw-editor script-editor"
+                  value={rawScript}
+                  onChange={(event) => setRawScript(event.target.value)}
+                  onScroll={syncGutter}
+                  wrap={softWrap ? "soft" : "off"}
+                  spellCheck={false}
+                  aria-label="Source script"
+                />
+              </div>
+              <div className="editor-foot">
+                <span>
+                  {sourceLines.length} lines · {rawScript.length} chars
+                </span>
+                <span>⌘/Ctrl + Enter to parse</span>
+              </div>
+              {parseWarnings.length > 0 ? (
+                <div
+                  className="script-error-summary"
+                  role="alert"
+                  tabIndex={-1}
+                  ref={errorSummaryRef}
+                >
+                  <h3>
+                    <WarningCircle size={12} weight="fill" />
+                    {parseWarnings.length} parse warning{parseWarnings.length === 1 ? "" : "s"}
+                  </h3>
+                  <ul>
+                    {parseWarnings.map((warning, index) => (
+                      <li key={`${warning.source_line}-${index}`}>
+                        {warning.source_line > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => revealSourceLine(warning.source_line)}
+                          >
+                            line {warning.source_line}: {warning.message}
+                          </button>
+                        ) : (
+                          <span>{warning.message}</span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
+            </section>
+
+            <section className="panel script-pane script-parsed">
+              <div className="panel-head">
+                <div>
+                  <h2 className="panel-title">
+                    <ListChecks size={15} weight="fill" />
+                    Parsed script
+                  </h2>
+                  <p className="panel-sub">
+                    {lineCount} lines · {report?.unknown_lines ?? 0} unparsed
+                  </p>
+                </div>
+                <div className="panel-actions">
+                  <button
+                    type="button"
+                    className="button button-ghost button-sm"
+                    onClick={() => void saveAndParse()}
+                    disabled={parsing}
+                  >
+                    Reparse
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-secondary button-sm"
+                    onClick={() => void buildStems()}
+                    disabled={buildingStems || lineCount === 0}
+                  >
+                    {buildingStems ? <span className="spinner" /> : <UsersThree size={13} />}
+                    {buildingStems ? "Building…" : "Stems"}
+                  </button>
+                </div>
+              </div>
+
+              <div className="script-health">
+                <span>{Math.round((report?.coverage ?? 0) * 100)}% coverage</span>
+                <span>·</span>
+                <span>{report?.source_lines ?? sourceLines.length} source lines</span>
+                <span>·</span>
+                <span>{report?.method ?? "—"}</span>
+              </div>
+
+              {llmParsing ? (
+                <div className="script-parsing" role="status" aria-live="polite">
+                  <div className="script-parse-stages">
+                    <span className="script-parse-stage script-parse-stage--active">Normalize</span>
+                    <CaretRight size={10} />
+                    <span className="script-parse-stage script-parse-stage--active">Attribute</span>
+                    <CaretRight size={10} />
+                    <span className="script-parse-stage">Validate verbatim</span>
+                  </div>
+                  <pre className="script-stream">
+                    {llmOutput || "Waiting for the local model…"}
+                  </pre>
+                </div>
+              ) : (
+                <>
+                  {project.script.scenes.length > 1 ? (
+                    <div className="script-scene-nav" aria-label="Jump to scene">
+                      {project.script.scenes.map((scene) => (
+                        <button
+                          type="button"
+                          className="script-scene-chip"
+                          key={scene.id}
+                          onClick={() =>
+                            document
+                              .getElementById(`script-scene-${scene.id}`)
+                              ?.scrollIntoView({ behavior: "smooth", block: "start" })
+                          }
+                        >
+                          {String(scene.id).padStart(2, "0")}
+                        </button>
                       ))}
                     </div>
                   ) : null}
-
-                  {scene.lines.map((line) => (
-                    <LineCard key={line.id} line={line} />
-                  ))}
-                </div>
-              ))
-            )}
+                  <div className="parsed script-parsed-list">
+                    {project.script.scenes.length === 0 ? (
+                      <div className="empty-list">
+                        No scenes yet. Paste a script and press <strong>Save &amp; parse</strong>.
+                      </div>
+                    ) : (
+                      project.script.scenes.map((scene) => (
+                        <div
+                          className="scene-block"
+                          id={`script-scene-${scene.id}`}
+                          key={scene.id}
+                        >
+                          <div className="scene-head">
+                            <span className="scene-number">
+                              {String(scene.id).padStart(2, "0")}
+                            </span>
+                            <span className="scene-heading">
+                              {scene.heading || `Scene ${scene.id}`}
+                            </span>
+                          </div>
+                          {scene.stage_directions.length > 0 ? (
+                            <div className="stage-list">
+                              {scene.stage_directions.map((direction, index) => (
+                                <span
+                                  className="stage-chip"
+                                  key={`${scene.id}-${index}`}
+                                  title={direction}
+                                >
+                                  <MusicNotes size={9} />
+                                  {direction}
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+                          {scene.lines.map((line) => (
+                            <LineCard
+                              key={line.id}
+                              line={line}
+                              onReveal={(target) => revealSourceLine(target.source_index)}
+                            />
+                          ))}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </>
+              )}
+            </section>
           </div>
-        </section>
 
-        <div>
-          <CoveragePanel project={project} />
-          <div style={{ height: 16 }} />
-          <CastPanel
-            project={project}
-            jobs={jobs}
-            onDesign={designVoice}
-            onUpload={(speaker, file) => void uploadVoice(speaker, file)}
-            onOpenVoices={(speaker) => {
-              setVoicesSpeaker(speaker);
-              setActiveStep("voices");
-            }}
-          />
-        </div>
+          <div className="script-disclosures">
+            <details className="script-disclosure">
+              <summary>
+                <CaretRight size={12} className="caret" />
+                Parse health · {parseWarnings.length} warning{parseWarnings.length === 1 ? "" : "s"}
+              </summary>
+              <CoveragePanel project={project} />
+            </details>
+            <details className="script-disclosure">
+              <summary>
+                <CaretRight size={12} className="caret" />
+                Cast · {characterCount}
+              </summary>
+              <CastPanel
+                project={project}
+                jobs={jobs}
+                onDesign={designVoice}
+                onUpload={(speaker, file) => void uploadVoice(speaker, file)}
+                onOpenVoices={(speaker) => {
+                  setVoicesSpeaker(speaker);
+                  setActiveStep("voices");
+                }}
+              />
+            </details>
+            {llmOutput && !llmParsing ? (
+              <details className="script-disclosure">
+                <summary>
+                  <CaretRight size={12} className="caret" />
+                  LLM output
+                </summary>
+                <pre className="script-stream script-stream--saved">{llmOutput}</pre>
+              </details>
+            ) : null}
+          </div>
         </div>
       ) : activeStep === "voices" ? (
         <VoicesBoard
@@ -3220,6 +3437,20 @@ export function ProjectPage() {
           onDesign={designVoice}
           onUpload={(speaker, file, name) => void uploadVoice(speaker, file, name)}
           onDirection={(speaker, text) => saveVoiceDirection(speaker, text)}
+          sunoVoiceSlot={
+            projectEngine(project) === "suno" &&
+            (voicesSpeaker || project.script.characters[Object.keys(project.script.characters)[0]])
+              ? (() => {
+                  const id = voicesSpeaker || Object.keys(project.script.characters)[0];
+                  return (
+                    <SunoVoicePanel
+                      character={project.script.characters[id]}
+                      onSelect={(speaker, persona) => void selectPersona(speaker, persona)}
+                    />
+                  );
+                })()
+              : undefined
+          }
         />
       ) : activeStep === "cut" ? (
         <MultiTrackEditor
@@ -3229,6 +3460,8 @@ export function ProjectPage() {
           onSaveCues={(cueList) => saveCues(cueList)}
           onDeleteCue={(cue) => deleteCue(cue)}
           onRefresh={() => void refreshProject()}
+          scene={selectedScene}
+          onSceneChange={setSelectedScene}
         />
       ) : activeStep === "stems" ? (
         <RenderBoard
@@ -3253,6 +3486,8 @@ export function ProjectPage() {
             onSaveStemText={(stem, text) => void saveStemText(stem, text)}
             onSuggestSunoStyle={suggestSunoStyle}
             onRefresh={() => void refreshProject()}
+            scene={selectedScene}
+            onSceneChange={setSelectedScene}
           />
       ) : activeStep === "sound" ? (
         <SoundBoard
@@ -3263,7 +3498,12 @@ export function ProjectPage() {
           onError={setError}
         />
       ) : activeStep === "stage" ? (
-        <StageBoard project={project} onRefresh={() => void refreshProject()} />
+        <StageBoard
+          project={project}
+          onRefresh={() => void refreshProject()}
+          cutScene={selectedScene}
+          onSceneChange={setSelectedScene}
+        />
       ) : (
         <MixBoard
           project={project}

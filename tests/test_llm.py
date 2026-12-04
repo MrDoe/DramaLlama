@@ -1,10 +1,20 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
 from drama_studio.api import create_app
-from drama_studio.llm import LLMError, LLMParseError, llm_parse_script
+from drama_studio.llm import (
+    LLMError,
+    LLMParseError,
+    _normalize,
+    _source_dialogue_lines,
+    canonicalize_bracket_script,
+    llm_parse_script,
+    parse_normalized,
+)
 
 RAW = """# TEST DRAMA
 
@@ -34,6 +44,20 @@ CANONICAL = """# TEST DRAMA
 MARA (cold): You're late.
 ELIAS (tired): Traffic.
 """
+
+
+BRACKET_FIXTURE = Path(__file__).parent / "fixtures" / "track22_bracket_script.md"
+BRACKET_HEADINGS = [
+    "Scene 1",
+    "SCENE 2 — GENESIS CORP SERVER ROOM",
+    "SCENE 3 — SECTOR 4 TUNNELS",
+    "SCENE 4 — PUMP STATION",
+    "SCENE 5 — OLD BROADCAST ROOM",
+]
+
+
+def bracket_raw() -> str:
+    return BRACKET_FIXTURE.read_text()
 
 
 class FakeClient:
@@ -113,6 +137,100 @@ def make_client(tmp_path, llm_client):
         tmp_path / "jobs.sqlite3", tmp_path / "projects", llm_client=llm_client
     )
     return app, TestClient(app)
+
+
+def test_bracket_normalizer_maps_headers_and_scenes():
+    canonical = canonicalize_bracket_script(bracket_raw())
+    assert canonical is not None
+    assert "-- Track 22" not in canonical
+    for heading in BRACKET_HEADINGS[1:]:
+        assert heading in canonical
+    assert "SILAS (spoken word, breathless, close):" in canonical
+    assert "JAX (spoken word, gruff, urgent, already moving | 3D: front left):" in canonical
+    assert "VANCE:" in canonical and "THORNE:" in canonical
+    assert (
+        "[SFX: a massive steel bulkhead slams shut | 3D: behind, close. "
+        "The echo rolls away down a long, dry tunnel]" in canonical
+    )
+    assert "Mara. Mara, look at me. Are you hurt?" in canonical
+    # Generic formats keep using the LLM instead.
+    assert canonicalize_bracket_script(RAW) is None
+
+
+def test_llm_parse_bracket_script_without_model():
+    raw = bracket_raw()
+    client = FakeClient(error=LLMError("LLM must not be called"))
+    result = llm_parse_script(raw, "en", client=client)
+
+    assert client.calls == []
+    assert result.report.method == "llm"
+    assert result.report.coverage == 1.0
+    assert result.report.warnings == []
+    assert [scene.heading for scene in result.script.scenes] == BRACKET_HEADINGS
+    assert set(result.script.characters) == {"SILAS", "MARA", "JAX", "VANCE", "THORNE"}
+    assert sum(len(scene.lines) for scene in result.script.scenes) == 85
+    assert sum(len(scene.stage_directions) for scene in result.script.scenes) == 33
+
+    blob = _normalize(
+        "\n".join(line.text for scene in result.script.scenes for line in scene.lines)
+    )
+    for text in _source_dialogue_lines(raw):
+        assert _normalize(text) in blob, text
+    directions = " ".join(
+        line.direction for scene in result.script.scenes for line in scene.lines
+    )
+    assert "already moving | 3D: front left" in directions
+    assert "right behind Silas" in directions
+
+
+def test_deterministic_parse_also_splits_bracket_script_scenes():
+    from drama_studio.parser import parse_script
+
+    result = parse_script(bracket_raw(), "en")
+    assert len(result.script.scenes) == 5
+    assert [scene.heading for scene in result.script.scenes][1:] == BRACKET_HEADINGS[1:]
+    assert sum(len(scene.lines) for scene in result.script.scenes) == 85
+    assert result.report.unknown_lines == 0
+
+
+def test_recall_gate_rejects_truncated_normalization():
+    raw = bracket_raw()
+    canonical = canonicalize_bracket_script(raw)
+    truncated = canonical.split("## SCENE 2 — GENESIS CORP SERVER ROOM")[0]
+    with pytest.raises(LLMParseError, match="dropped"):
+        parse_normalized(truncated, raw, "en", check_recall=True)
+
+
+def test_api_llm_parse_bracket_script_offline(tmp_path):
+    _, client = make_client(tmp_path, FakeClient(error=LLMError("offline")))
+    project = client.post(
+        "/api/projects",
+        json={"title": "Track 22", "language": "en", "script_text": bracket_raw()},
+    ).json()
+    response = client.post(
+        f"/api/projects/{project['id']}/parse", json={"method": "llm"}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["report"]["method"] == "llm"
+    assert body["report"]["warnings"] == []
+    assert [scene["heading"] for scene in body["script"]["scenes"]] == BRACKET_HEADINGS
+
+
+def test_api_llm_parse_stream_bracket_script(tmp_path):
+    _, client = make_client(tmp_path, FakeClient(error=LLMError("offline")))
+    project = client.post(
+        "/api/projects",
+        json={"title": "Track 22", "language": "en", "script_text": bracket_raw()},
+    ).json()
+    response = client.post(
+        f"/api/projects/{project['id']}/parse/stream", json={"method": "llm"}
+    )
+    assert response.status_code == 200
+    assert "event: result" in response.text
+    assert "event: error" not in response.text
+    assert '"method": "llm"' in response.text
+    assert "GENESIS CORP SERVER ROOM" in response.text
 
 
 def test_api_llm_parse(tmp_path):

@@ -7,7 +7,7 @@ sourceRefs:
   - web/src/audio/syncEngine.ts
   - src/drama_studio/mixer.py
   - src/drama_studio/api.py
-lastReviewed: 2026-11-21
+lastReviewed: 2026-11-28
 ---
 
 # Multitrack Cut board
@@ -83,6 +83,12 @@ rules.
 - Waveform rows resize to the natural height of the left track card. Measure
   from the card's child content, not its box: grid stretch makes the card
   follow the canvas height and a box measurement feeds back.
+- The toolbar's Scene dropdown zooms/filters the timeline to one scene (All
+  scenes restores the full view). It is a view-only lens: drawing, picking and
+  playback are narrowed, but saves still write the complete cut sheet. The
+  choice is shared with [[concepts/spatial-stage-rendering]] and the Stems
+  render queue — the Stage board opens the same scene, clicking a Stage tab
+  updates the Cut dropdown, and the Stems step filters its cards to that scene.
 
 ## Related
 

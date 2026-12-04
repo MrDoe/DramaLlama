@@ -140,6 +140,11 @@ function slimPersona(item) {
   };
 }
 
+function pickPersona(data) {
+  if (!data || typeof data !== "object") return null;
+  return data.persona ?? data.personas?.[0] ?? (data.id ? data : null);
+}
+
 function personaList(data) {
   if (Array.isArray(data)) return data;
   if (Array.isArray(data?.personas)) return data.personas;
@@ -275,6 +280,35 @@ async function main() {
                   }
                 : null,
             },
+          });
+        } catch (error) {
+          return send(res, 502, { ok: false, error: error.message });
+        }
+      }
+
+      // Create a voice persona from an existing Suno song/track clip.
+      if (req.method === "POST" && url.pathname === "/personas") {
+        try {
+          const body = await readBody(req);
+          const name = String(body?.name || "").trim();
+          const clipIds = Array.isArray(body?.clip_ids)
+            ? body.clip_ids.map((id) => String(id).trim()).filter(Boolean)
+            : [];
+          if (!name || clipIds.length === 0) {
+            return send(res, 400, { ok: false, error: "name and clip_ids are required" });
+          }
+          const result = await callTool("create_persona", {
+            name,
+            clip_ids: clipIds,
+            description: String(body?.description || ""),
+            is_voice_recording: true,
+          });
+          const persona = pickPersona(result.data);
+          if (!persona) throw new Error("Suno returned no persona");
+          return send(res, 200, {
+            ok: true,
+            // A persona created from a song is a voice persona by construction.
+            persona: { ...slimPersona(persona), persona_model: "voice_persona" },
           });
         } catch (error) {
           return send(res, 502, { ok: false, error: error.message });

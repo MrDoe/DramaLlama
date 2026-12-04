@@ -12,6 +12,7 @@ from . import __version__
 from .config import LLM_KEEP_ALIVE
 from .models import ParseResult, ParseWarning
 from .parser import parse_script
+from .script_format import canonicalize_bracket_script
 from .settings import LlmSettings, resolve_llm
 
 
@@ -54,6 +55,17 @@ Rules:
 - Scene headings become `## ...` lines with their original wording and order.
   If the script has no headings, start with `## SCENE 1`. The title becomes
   the `# Title` first line.
+- `=== SCENE CHANGE: NAME ===` is a scene heading: emit `## SCENE n — NAME`,
+  numbered in source order. Never stop at a scene-change marker; continue to
+  the end of the script. A `-- Track n: Title` line is metadata: drop it.
+- Bracketed voice headers are attribution, not dialogue: `[Male Voice: Silas,
+  breathless]`, `[Mara: cold]` and `[Vance]` mean that character speaks the
+  lines that follow. Put the text after the character's name into
+  `(direction)`, including any `| 3D: ...` note. Do not use "Male Voice" or
+  "Female Voice" as a character name.
+- `[SFX: ...]`, `[MUSIC: ...]`, `[Pause ...]` stay verbatim as bracket lines.
+- One physical dialogue line stays one canonical line. Never merge adjacent
+  spoken lines, and never drop a line.
 - Every spoken line appears exactly once.
 """
 
@@ -84,6 +96,22 @@ def _normalize(text: str) -> str:
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"[^\w\s]", " ", text, flags=re.UNICODE)
     return " ".join(text.lower().split())
+
+
+def _source_dialogue_lines(raw: str) -> list[str]:
+    """Physical source lines that must survive as dialogue after normalization."""
+    candidates: list[str] = []
+    for line in raw.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        text = line.strip()
+        if (
+            not text
+            or text.startswith(("[", "#", ">", "|", "=", "*", "---", "--"))
+            or text.upper() in {"END", "ENDE", "THEEND", "FIN"}
+            or re.match(r"^(?:SCENE|SZENE|ACT|AKT)\s+\d+\b|^(?:INT|EXT)\b", text, re.I)
+        ):
+            continue
+        candidates.append(text)
+    return candidates
 
 
 def _is_embedding_name(name: str) -> bool:
@@ -594,13 +622,16 @@ def make_llm_client() -> LLMClient:
     return make_llm_client_for(settings)
 
 
-def parse_normalized(canonical: str, raw: str, language: str) -> ParseResult:
-    """Deterministic parse of normalized text plus the verbatim gate.
+def parse_normalized(
+    canonical: str, raw: str, language: str, *, check_recall: bool = False
+) -> ParseResult:
+    """Deterministic parse of normalized text plus verbatim and recall gates.
 
     Shared by the blocking parse and the streaming endpoint so both enforce
     the same bar: every parsed line must survive verbatim in the pasted
-    source. The LLM's job is only to reformat; structure comes from the
-    deterministic parser.
+    source. When ``check_recall`` is set (bracket-format scripts), every
+    source dialogue line must also survive in the output — the old
+    precision-only gate accepted silent truncation at a scene marker.
     """
     result = parse_script(canonical, language)
     total = sum(len(scene.lines) for scene in result.script.scenes)
@@ -626,6 +657,33 @@ def parse_normalized(canonical: str, raw: str, language: str) -> ParseResult:
             f"LLM dialogue coverage is only {coverage:.0%}; "
             "refusing to replace the source text"
         )
+    if check_recall:
+        parsed_blob = _normalize(
+            "\n".join(
+                line.text
+                for scene in result.script.scenes
+                for line in scene.lines
+            )
+        )
+        candidates = _source_dialogue_lines(raw)
+        missing = [
+            text
+            for text in candidates
+            if _normalize(text) and _normalize(text) not in parsed_blob
+        ]
+        if candidates and len(missing) / len(candidates) > 0.15:
+            raise LLMParseError(
+                f"LLM dropped {len(missing)} of {len(candidates)} source "
+                "dialogue lines; refusing to replace the source text"
+            )
+        for text in missing:
+            result.report.warnings.append(
+                ParseWarning(
+                    source_line=0,
+                    message="source dialogue line missing from LLM output",
+                    text=text[:120],
+                )
+            )
     result.report.method = "llm"
     return result
 
@@ -655,6 +713,13 @@ def llm_parse_script(
     client: LLMClient | None = None,
     model: str | None = None,
 ) -> ParseResult:
-    """LLM parse: normalize any input format, then parse deterministically."""
+    """LLM parse: normalize any input format, then parse deterministically.
+
+    Bracket-tagged scripts are normalized deterministically — no model call,
+    no chance of dropping everything after a scene-change marker.
+    """
+    canonical = canonicalize_bracket_script(raw)
+    if canonical is not None:
+        return parse_normalized(canonical, raw, language, check_recall=True)
     canonical = normalize_llm_text(raw, language, client=client, model=model)
     return parse_normalized(canonical, raw, language)

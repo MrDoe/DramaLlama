@@ -113,6 +113,141 @@ def test_import_suno_take_attaches_take(tmp_path):
     assert (store.project_dir(project.id) / take.file).exists()
     alignment = updated.alignments[stem.id]
     assert alignment.lines and all(line.fallback for line in alignment.lines)
+    # An estimate is still a cut: the mixer reads lines/<id>.wav, so importing
+    # a clip must produce the sliced clips, not just timing metadata.
+    lines_dir = store.project_dir(project.id) / "lines"
+    for line in alignment.lines:
+        clip = lines_dir / f"{line.id}.wav"
+        assert clip.exists(), f"no line clip for {line.id}"
+        assert sf.info(str(clip)).frames > 0
+
+
+def test_estimate_alignment_cuts_real_audio(tmp_path):
+    from drama_studio.handlers import _estimate_alignment
+    from drama_studio.models import Line
+
+    take = tmp_path / "take.wav"
+    sf.write(str(take), np.ones(24_000, dtype=np.float32), 24_000)
+    lines = [
+        Line(id="s1-01", scene=1, speaker="MARA", text="One two."),
+        Line(id="s1-02", scene=1, speaker="MARA", text="Three."),
+    ]
+    alignment = _estimate_alignment(
+        "s1-mara",
+        1.0,
+        lines,
+        take_id="take-1",
+        take_path=take,
+        output_dir=tmp_path,
+    )
+    assert [line.id for line in alignment.lines] == ["s1-01", "s1-02"]
+    first = tmp_path / "lines" / "s1-01.wav"
+    second = tmp_path / "lines" / "s1-02.wav"
+    assert first.exists() and second.exists()
+    data, sr = sf.read(str(first), dtype="float32")
+    assert sr == 24_000 and len(data) > 0
+
+
+def test_store_repairs_missing_clips_on_legacy_estimate(tmp_path):
+    from drama_studio.models import AlignedLine, AlignmentResult, Take
+
+    store, project = _library_project(tmp_path)
+    stem = next(item for item in project.stems if item.id == "s1-mara")
+    take_path = store.project_dir(project.id) / "audio" / "takes" / "legacy.wav"
+    take_path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(take_path), np.ones(24_000, dtype=np.float32), 24_000)
+    take = Take(
+        id="legacy-take",
+        file=str(take_path.relative_to(store.project_dir(project.id))),
+        engine="suno",
+        duration_s=1.0,
+        sample_rate=24_000,
+        seed=1,
+        selected=True,
+    )
+    stem.takes = [take]
+    project.alignments[stem.id] = AlignmentResult(
+        stem_id=stem.id,
+        aligner="estimate",
+        lines=[
+            AlignedLine(
+                id="s1-01",
+                line_id="s1-01",
+                take_id=take.id,
+                start_s=0.0,
+                end_s=0.5,
+                fallback=True,
+            )
+        ],
+    )
+    store.save(project)
+    assert not (store.project_dir(project.id) / "lines" / "s1-01.wav").exists()
+
+    loaded = store.get(project.id)
+    clip = store.project_dir(project.id) / "lines" / "s1-01.wav"
+    assert clip.exists()
+    assert sf.info(str(clip)).frames > 0
+    assert loaded.alignments[stem.id].lines[0].take_id == take.id
+
+
+def test_forced_realign_recuts_suno_voice_switch(tmp_path):
+    import drama_studio.handlers as handler_module
+    from drama_studio.models import AlignedLine, AlignmentResult, Take
+
+    store, project = _library_project(tmp_path)
+    stem = next(item for item in project.stems if item.id == "s1-mara")
+    directory = store.project_dir(project.id)
+    (directory / "audio" / "takes").mkdir(parents=True, exist_ok=True)
+    sf.write(
+        str(directory / "audio" / "takes" / "b.wav"),
+        np.ones(48_000, dtype=np.float32),
+        24_000,
+    )
+    take = Take(
+        id="take-b",
+        file="audio/takes/b.wav",
+        engine="suno",
+        duration_s=2.0,
+        sample_rate=24_000,
+        seed=2,
+        selected=True,
+    )
+    stem.takes = [take]
+    project.alignments[stem.id] = AlignmentResult(
+        stem_id=stem.id,
+        aligner="manual",
+        lines=[
+            AlignedLine(
+                id="s1-01",
+                line_id="s1-01",
+                take_id="old-take",
+                start_s=0.0,
+                end_s=0.5,
+                position_s=0.0,
+            )
+        ],
+    )
+    store.save(project)
+
+    with mock.patch.object(handler_module, "_STORE", store):
+        queue = JobQueue(tmp_path / "jobs.sqlite3")
+        job = queue.enqueue(
+            "stem.realign",
+            {
+                "project_id": project.id,
+                "stem_id": stem.id,
+                "force": True,
+            },
+        )
+        Worker(
+            queue, {"stem.realign": handler_module.realign_stem}, worker_id="test"
+        ).run_once()
+        assert queue.get(job.id).status == "succeeded", queue.get(job.id).error
+
+    alignment = store.get(project.id).alignments[stem.id]
+    assert alignment.aligner == "estimate"
+    assert all(line.take_id == take.id for line in alignment.lines)
+    assert sf.info(str(directory / "lines" / "s1-01.wav")).frames > 0
 
 
 def test_import_suno_take_requires_clip_id(tmp_path):

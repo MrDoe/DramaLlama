@@ -4,11 +4,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from drama_studio.api import create_app
-from drama_studio.llm import LLMError
+from drama_studio.llm import LLMError, LLMParseError
 from drama_studio.models import Character, Line, ParseReport, Project, Scene, Script
 from drama_studio.stems import build_stems
 from drama_studio.suno_lyrics import (
     check_lyrics_verbatim,
+    check_parenthetical_tags,
     format_suno_lyrics,
     llm_format_suno_lyrics,
     resolve_suno_lyrics,
@@ -75,6 +76,29 @@ def test_deterministic_sanitizes_brackets_and_adds_baseline():
 def test_verbatim_check_flags_paraphrase():
     missing = check_lyrics_verbatim("[cold]\nYou are late.", make_lines())
     assert len(missing) == 3  # none of the three lines match
+
+
+def test_deterministic_sheet_never_uses_parentheses_for_tags():
+    lines = [
+        Line(id="s1-01", scene=1, speaker="MARA", text="Hi.", direction="cold (whisper)")
+    ]
+    lyrics = format_suno_lyrics(lines)
+    assert "[cold whisper]" in lyrics
+    assert "(" not in lyrics and ")" not in lyrics
+    assert check_parenthetical_tags(lyrics) == []
+
+
+def test_llm_sheet_rejected_when_parentheses_used_as_tags():
+    sheet = GOOD_SHEET.replace("[cold, measured]", "(cold, measured)")
+    assert check_parenthetical_tags(sheet) == ["(cold, measured)"]
+    with pytest.raises(LLMParseError, match="background vocals"):
+        llm_format_suno_lyrics(make_lines(), client=StreamClient(chunks=[sheet]))
+
+
+def test_llm_sheet_rejected_when_parentheses_nested_in_tag():
+    sheet = GOOD_SHEET.replace("[cold, measured]", "[cold, (whisper)]")
+    with pytest.raises(LLMParseError, match="background vocals"):
+        llm_format_suno_lyrics(make_lines(), client=StreamClient(chunks=[sheet]))
 
 
 class StreamClient:

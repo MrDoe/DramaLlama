@@ -64,6 +64,8 @@ from .models import (
     StageRoom,
     utcnow,
 )
+from .parser import parse_script
+from .script_format import canonicalize_bracket_script
 from .settings import preview_llm, resolve_llm, resolve_suno, write_llm, write_suno
 from .sfx import SfxLibrary
 from .stems import build_stems
@@ -594,7 +596,9 @@ def create_app(
         if body.method not in {"deterministic", "llm"}:
             raise HTTPException(status_code=400, detail="method must be deterministic or llm")
         if body.method == "llm":
-            if any(
+            # Bracket scripts are normalized without a model, so they can be
+            # parsed while a render holds the GPU.
+            if canonicalize_bracket_script(project.raw_script) is None and any(
                 job.type in {"stem.render", "reference.design"}
                 for job in queue.list_jobs("running", 50)
             ):
@@ -635,7 +639,8 @@ def create_app(
         project = project_or_404(project_id)
         if body.method != "llm":
             raise HTTPException(status_code=400, detail="method must be llm for streaming")
-        if any(
+        canonical = canonicalize_bracket_script(project.raw_script)
+        if canonical is None and any(
             job.type in {"stem.render", "reference.design"}
             for job in queue.list_jobs("running", 50)
         ):
@@ -646,22 +651,32 @@ def create_app(
 
         def generate():
             client = app.state.llm
-            collected = ""
-            try:
-                for chunk in client.chat_stream(
-                    normalize_messages(project.raw_script, project.language),
-                    temperature=0.2,
-                    keep_alive=LLM_KEEP_ALIVE if False else 0,
-                    model=None,
-                ):
-                    collected += chunk
+            collected = canonical or ""
+            if canonical is None:
+                try:
+                    for chunk in client.chat_stream(
+                        normalize_messages(project.raw_script, project.language),
+                        temperature=0.2,
+                        keep_alive=LLM_KEEP_ALIVE if False else 0,
+                        model=None,
+                    ):
+                        collected += chunk
+                        yield f"event: token\ndata: {json.dumps(chunk)}\n\n"
+                except Exception as exc:
+                    yield f"event: error\ndata: {json.dumps(str(exc))}\n\n"
+                    return
+            else:
+                # Bracket scripts need no model call; stream the exact text so
+                # the UI's live preview still shows what is being parsed.
+                for start in range(0, len(canonical), 400):
+                    chunk = canonical[start : start + 400]
                     yield f"event: token\ndata: {json.dumps(chunk)}\n\n"
-            except Exception as exc:
-                yield f"event: error\ndata: {json.dumps(str(exc))}\n\n"
-                return
             try:
                 result = parse_normalized(
-                    collected, project.raw_script, project.language
+                    collected,
+                    project.raw_script,
+                    project.language,
+                    check_recall=canonical is not None,
                 )
                 result.script.title = project.title
                 updated = store.reparse(
@@ -673,13 +688,23 @@ def create_app(
                 updated = store.save(updated)
                 yield f"event: result\ndata: {json.dumps(updated.model_dump(mode='json'))}\n\n"
             except (LLMParseError, LLMError) as exc:
-                fallback = store.reparse(project, method="deterministic")
+                if canonical is not None:
+                    parsed = parse_script(canonical, project.language)
+                    parsed.script.title = project.title
+                    parsed.report.method = "llm"
+                    fallback = store.reparse(
+                        project,
+                        method="llm",
+                        script=parsed.script,
+                        report=parsed.report,
+                    )
+                    message = f"LLM parse failed; bracket normalization kept: {exc}"
+                else:
+                    fallback = store.reparse(project, method="deterministic")
+                    message = f"LLM parse failed; deterministic parse kept: {exc}"
                 if fallback.report is not None:
                     fallback.report.warnings.append(
-                        ParseWarning(
-                            source_line=0,
-                            message=f"LLM parse failed; deterministic parse kept: {exc}",
-                        )
+                        ParseWarning(source_line=0, message=message)
                     )
                     fallback = store.save(fallback)
                 yield f"event: result\ndata: {json.dumps(fallback.model_dump(mode='json'))}\n\n"
@@ -1752,7 +1777,14 @@ def create_app(
         if not any(take.id == body.take_id for take in stem.takes):
             raise HTTPException(status_code=404, detail="take not found")
         previous = next((take for take in stem.takes if take.selected), None)
+        chosen = next((take for take in stem.takes if take.id == body.take_id), None)
         alignment = project.alignments.get(stem_id)
+        # A Suno voice switch means new audio: re-cut it against the main
+        # script instead of keeping the previous take's cut windows.
+        recut = bool(
+            chosen
+            and (project.default_engine == "suno" or chosen.engine == "suno")
+        )
         if previous is not None and alignment is not None:
             from .cuts import freeze_legacy_cuts
 
@@ -1760,19 +1792,19 @@ def create_app(
         for take in stem.takes:
             take.selected = take.id == body.take_id
 
-        # Don't re-align when switching takes: only align once per take and
-        # store it. Realign only when there is no alignment yet for this stem.
-        safe_realign = alignment is None or not alignment.lines
+        # Non-Suno projects keep a per-take cut sheet; Suno projects re-cut
+        # from the selected take every time the voice changes.
+        should_realign = recut or alignment is None or not alignment.lines
         project = store.save(project)
-        job = (
-            queue.enqueue(
-                "stem.realign",
-                {"project_id": project_id, "stem_id": stem_id},
-                priority=5,
-            )
-            if safe_realign
-            else None
-        )
+        job = active_job(project_id, "stem.realign", stem_id)
+        if job is None and should_realign:
+            payload: dict[str, Any] = {
+                "project_id": project_id,
+                "stem_id": stem_id,
+            }
+            if recut:
+                payload["force"] = True
+            job = queue.enqueue("stem.realign", payload, priority=5)
         return {
             "project": project.model_dump(mode="json"),
             "job": job.model_dump(mode="json") if job else None,
@@ -1812,6 +1844,24 @@ def create_app(
             return SunoBridge().get_persona(persona_id)
         except SunoError as exc:
             raise HTTPException(status_code=502, detail=str(exc))
+
+    @app.post("/api/suno/personas")
+    def create_suno_persona(body: dict[str, Any]) -> dict[str, Any]:
+        """Create a Suno voice from one of the user's existing song/track clips."""
+        name = str(body.get("name") or "").strip()
+        clip_id = str(body.get("clip_id") or "").strip()
+        if not name or not clip_id:
+            raise HTTPException(status_code=400, detail="name and clip_id are required")
+        try:
+            data = SunoBridge().create_persona(name, [clip_id])
+        except SunoError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        persona = data.get("persona") or {}
+        if not persona.get("id"):
+            raise HTTPException(
+                status_code=502, detail="Suno did not return a persona id"
+            )
+        return {"ok": True, "persona": persona}
 
     @app.get("/api/suno/library")
     def suno_library(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:

@@ -965,3 +965,60 @@ so staging works out of the box.
 LAPACKE (use the official package), MSVC asked for C11 makes SAF pick `_Complex`
 types it lacks, and the shim exported symbols with a GCC-only attribute. This
 closes the "Open" point of the previous entry.
+
+## [2026-11-27] implement | Bracket-script parse and bracket-only Suno tags
+
+The LLM parse of a `[Voice: …]` / `=== SCENE CHANGE: … ===` script silently
+dropped 31 of 81 dialogue lines while reporting coverage 1.0: the verbatim
+gate only checked precision. `script_format.py` now normalizes that grammar
+deterministically (no model call on either parse endpoint), and
+`parse_normalized()` has an opt-in recall gate for dropped source lines.
+Suno direction tags are now strictly `[...]`: parentheses mean background
+vocals in Suno, so tag cleaning strips them and LLM sheets with `(...)` are
+rejected in favour of the deterministic sheet. 530 tests pass.
+
+Wiki lint after the update: 0 orphans, 0 dangling links, 0 dead sourceRefs;
+26 pages remain stale against the 2026-11-27 commits plus these uncommitted
+edits. New concept linked from `script-to-stem-pipeline`.
+
+## [2026-11-27] fix | Auto-cutting imported Suno stems
+
+Imported Suno takes got estimated cut windows but no `lines/*.wav` clips, so
+the mixer and Cut board had nothing to play. `_estimate_alignment()` now slices
+the take into real line clips; render, realign and library import all pass the
+take path. `cuts.repair_missing_estimate_clips()` regenerates missing slices
+for existing estimate sheets on project load.
+
+## [2026-11-28] implement | Suno voices, scene outline, Cut/Stage scene link
+
+Suno-mode Voices can now create a persona from an existing library song/track
+(bridge `POST /personas`, API `POST /api/suno/personas`) and assign it, or pick
+an existing Suno Voice. Script shows a parsed scene outline. Cut's Scene
+dropdown zooms/filters the timeline and shares its selection with the Stage
+board. Verified live in Firefox: scene outline, persona + clip pickers,
+Cut zoom 328% on scene 2, and scene selection round-tripping between Cut and
+Stage. Web build and 534 tests green.
+
+## [2026-11-28] fix | Deterministic parse also splits bracket scripts
+
+`parse_script()` now runs the same deterministic bracket canonicalizer as the
+LLM parse path, so "Save & parse" and "LLM parse" both split
+`=== SCENE CHANGE ===` scripts into scenes. Verified on a copy of
+`untitled-drama-2a8bd9`: both endpoints return 5 scenes / 86 lines / 0 warnings.
+The user's live :8770 process predates the fix and needs a restart.
+
+## [2026-11-28] fix | Re-cut Suno voice switches from the main script
+
+`PATCH /stems/{id}/take` now queues a forced `stem.realign` whenever a Suno
+voice is selected, so new audio gets fresh cuts and line clips instead of
+keeping the previous take's windows; `realign_stem` replaces even manual sheets
+when `force` is set. Verified on a copy of `untitled-drama-2a8bd9`:
+switching a take produced job payload `force=True`, an `estimate` sheet bound to
+the new take, and new line clips.
+
+## [2026-11-28] implement | Scene selection in the Stems step
+
+The render queue now has the same Scene dropdown as Cut and Stage, bound to the
+shared selection. It filters the scene cards and limits "Generate all" to the
+visible stems. Verified live: selecting scene 2 left only that scene's cards,
+and Cut's dropdown plus Stage's active tab both followed the selection.

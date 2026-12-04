@@ -3,6 +3,8 @@
 Suno does not take plain prose plus a separate instruction field. It reads
 the lyrics themselves, where ``[square bracket]`` lines describe delivery
 (style, emotion, intensity) and the remaining lines are sung/spoken verbatim.
+Round parentheses are never used for tags: Suno reads them as background
+vocals, so every direction tag must use square brackets.
 
 This module owns both passes:
 
@@ -45,14 +47,17 @@ Rules:
   [cold, measured] or [shouting, furious] describing voice, style and emotion.
   Use the supplied direction hints; enrich them in a few words when useful.
 - You may add ONE opening tag (e.g. [low room tone, tense]) for the scene mood.
+- Use SQUARE BRACKETS [...] for every tag. NEVER use parentheses (...) for
+  tags: in Suno they mean background vocals, not delivery instructions.
 - Never add dialogue, narration, speaker names or stage directions of your own.
 - Never put spoken words inside [...] brackets.
 """
 
 
 def _clean_tag_part(value: str) -> str:
-    """Strip bracket characters so tags cannot nest or swallow dialogue."""
-    return re.sub(r"[\[\]]", "", value).strip(" ,;:.").strip()
+    """Strip bracket/round characters so tags cannot nest or read as vocals."""
+    # In Suno, (...) means background vocals; only [...] may mark a tag.
+    return re.sub(r"[\[\]()]", "", value).strip(" ,;:.").strip()
 
 
 def line_tag(line: Line) -> str:
@@ -97,6 +102,19 @@ def _normalize(text: str) -> str:
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"[^\w\s]", " ", text, flags=re.UNICODE)
     return " ".join(text.lower().split())
+
+
+def check_parenthetical_tags(lyrics: str) -> list[str]:
+    """Return tag fragments that use Suno's background-vocal parentheses."""
+    bad: list[str] = []
+    for line in lyrics.splitlines():
+        stripped = line.strip()
+        if re.match(r"^\([^)]{1,120}\)$", stripped):
+            bad.append(stripped)
+        for tag in re.findall(r"\[[^\]]*\]", stripped):
+            if "(" in tag or ")" in tag:
+                bad.append(tag)
+    return bad
 
 
 def check_lyrics_verbatim(lyrics: str, lines: list[Line]) -> list[str]:
@@ -167,6 +185,12 @@ def llm_format_suno_lyrics(
         raise LLMParseError(
             "Suno lyrics LLM dropped or rewrote "
             f"{len(missing)} line(s), e.g. {missing[0]!r}; refusing sheet"
+        )
+    bad_tags = check_parenthetical_tags(lyrics)
+    if bad_tags:
+        raise LLMParseError(
+            "Suno lyrics used parentheses (background vocals) instead of "
+            f"square brackets: {bad_tags[0]!r}; refusing sheet"
         )
     return lyrics
 

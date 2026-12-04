@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import type { Job, Project } from "../types";
 import { initials, speakerStyle } from "../utils";
 import { VoiceStudio } from "./VoiceStudio";
@@ -12,6 +13,7 @@ export function VoicesBoard({
   onDesign,
   onUpload,
   onDirection,
+  sunoVoiceSlot,
 }: {
   project: Project;
   jobs: Record<string, Job>;
@@ -33,6 +35,7 @@ export function VoicesBoard({
   ) => void;
   onUpload: (speaker: string, file: File, name?: string) => void;
   onDirection: (speaker: string, text: string) => Promise<void>;
+  sunoVoiceSlot?: ReactNode;
 }) {
   const lines = project.script.scenes.flatMap((scene) => scene.lines);
   const characters = Object.values(project.script.characters).sort((a, b) => {
@@ -102,6 +105,7 @@ export function VoicesBoard({
             onDesign={onDesign}
             onUpload={onUpload}
             onDirection={onDirection}
+            sunoSlot={sunoVoiceSlot}
           />
         ) : (
           <section className="panel voice-page-panel">
