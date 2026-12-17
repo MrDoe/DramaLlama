@@ -5,7 +5,7 @@ sourceRefs:
   - suno-bridge/server.mjs
   - src/drama_studio/suno.py
   - src/drama_studio/handlers.py
-lastReviewed: 2026-11-13
+lastReviewed: 2026-12-04
 ---
 
 # Suno music bridge
@@ -33,6 +33,7 @@ Drama Llama (Python)
 | `GET /clip/{id}` | poll generation status |
 | `POST /download` | download WAV into a project/SFX folder |
 | `GET /library?limit=` | newest own clips, for the import picker |
+| `GET /search?q=&limit=` | whole-library title search via `search_songs`, for the Stems-page import picker |
 
 Drama Llama enqueues `suno.generate`, polls the clip, downloads **WAV** (the
 M4A path can return an undecodable stream), indexes it in `SfxLibrary`, and
@@ -49,6 +50,12 @@ as a `music` cue.
   100", the bridge turned that into a 502 and the Sound step showed an empty
   panel. Both sides clamp to 100 now; the REST route still accepts a larger
   `limit` and returns a page of 100.
+- `/library` only walks the feed newest-first, so the Stems-page import picker
+  searches the **whole** library through `GET /search?q=` (upstream
+  `search_songs`, `/api/search/`, own songs only, one page of 100). The UI
+  debounces 350 ms and falls back to filtering the recent feed when the search
+  fails. Chain: bridge `/search` → `SunoBridge.search_library` →
+  `GET /api/suno/library/search` → `api.sunoLibrarySearch` → `SunoImportRow`.
 - Generation is serialised and captcha-gated; failures usually mean the
   extension is disconnected or Turnstile needs a human click.
 - After a Suno account switch (logout/login), downloads fail until the

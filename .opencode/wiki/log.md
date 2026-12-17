@@ -1028,3 +1028,52 @@ and Cut's dropdown plus Stage's active tab both followed the selection.
 Export to Ardour on the Cut board. Verified by rendering exports of all local
 projects with `ardour9-export` and comparing with their mixes, and by a live
 browser check. Not yet opened in the Ardour GUI.
+
+## [2026-12-04] ingest | Suno whole-library search on the Stems page
+
+Import picker on the Stems step could only filter the newest ~100 feed clips.
+Added `GET /search?q=` to suno-bridge (upstream `search_songs` over the user's
+whole library) → `SunoBridge.search_library` → `GET /api/suno/library/search`
+→ debounced server-side search in `SunoImportRow`, with graceful fallback to
+local filtering of the recent feed when the search fails. Tests added in
+`tests/test_suno.py` and `tests/test_suno_library.py`; full suite green.
+
+## [2026-12-17] implement | Trusted production core: revisions, leases, safe swaps, CI
+
+Added revisioned `ProjectStore.save/update` with cross-process locks,
+409 `RevisionConflict`, and `.deleted` tombstones; migrated long-job merges
+(`_save_job_result`, `_save_character`, realign re-check, Suno music append,
+mix freshness by input revision). Fenced job executions with `lease_token`,
+transactional cancel-aware/exhaustion-aware stale recovery, and SQL project job
+queries (dropping the 200-job cap). Hardened mix invalidation, stem rebuild
+setting preservation/alignment pruning, WAV-only Suno downloads, frontend draft
+preservation and cue error propagation, and two-phase installer payload swaps.
+Added general CI workflow, Vitest timeline/cue tests, and regression tests for
+all of the above; Ruff clean across src/tests/installer/scripts.
+
+## [2026-12-17] implement | Queue scopes/dependencies/GPU lease and release preflight
+
+`JobQueue` now derives active scope keys with a partial unique index and request
+fingerprints (same input returns the existing job, different input raises
+`JobConflict` → 409 `active_job_conflict`), supports `depends_on` so mix/export/
+preview wait for active media jobs instead of overtaking them by priority, and
+serializes GPU work via SQLite `resource_leases` across workers and API local-LLM
+calls (queued GPU jobs block API leases; API leases expire after 15 minutes).
+Local LLM parse/lyrics/style acquire the shared gate; streamed parse releases in
+`finally`; `cmd_serve` stops/cancels the worker, joins briefly, unloads engines
+and stops the Suno bridge. Installer `load_state(strict=True)` preserves corrupt
+state; Breeze verify checks both model shards. Added
+`scripts/check_release.py` + preflight gate, required appimagetool and
+`cosyvoice-linux` on tag releases. Tests added across jobs/API/installer; full
+backend suite green.
+
+## [2026-12-17] implement | Stable script IDs and project backup/restore
+
+`store.reparse()` now reconciles old/new scripts (`reconcile.py`): matched lines
+keep IDs (`(speaker,text,direction)` + same-speaker pairing inside replace
+blocks), new lines get never-reused `s<scene>-x<random>` IDs, and matched scenes
+keep IDs through heading `SequenceMatcher`; repeated reparses are stable. Added
+`backup.py` + `drama-llama backup <id> -o zip` / `restore zip [--replace]` with
+manifest, traversal/symlink rejection, model validation, atomic swap under the
+project lock and tombstone clearing. Tests in `test_reconciliation.py` and
+`test_backup.py`; full suite green.

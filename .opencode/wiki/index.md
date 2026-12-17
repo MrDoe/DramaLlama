@@ -26,6 +26,8 @@ Working knowledge for Drama Llama, the local script-to-audio-drama app.
 - [[concepts/spatial-coordinate-convention]] — stage vs SAF vs ims axes, the `90 - facing` rotation, the y-flip trap, ACN/N3D vs AmbiX.
 - [[concepts/project-json-concurrency]] — long jobs vs one JSON file: lost updates, two-process SFX index, lease recovery.
 - [[concepts/bracket-script-normalization]] — exact parse for `[Voice: …]` / `=== SCENE CHANGE ===` scripts; Suno tags are always `[...]`.
+- [[concepts/stable-script-identity]] — content-matched scene/line ID preservation across reparses; fresh IDs never reuse removed ones.
+- [[concepts/project-backup-restore]] — portable ZIP backup/restore, path/symlink validation, atomic replace under the project lock.
 
 ## Engines and music
 
