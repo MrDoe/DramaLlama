@@ -1077,3 +1077,14 @@ keep IDs through heading `SequenceMatcher`; repeated reparses are stable. Added
 manifest, traversal/symlink rejection, model validation, atomic swap under the
 project lock and tombstone clearing. Tests in `test_reconciliation.py` and
 `test_backup.py`; full suite green.
+
+## [2026-12-17] release | v0.4.5
+
+Bumped the seven canonical version files from 0.4.4 to 0.4.5
+(`INSTALL.md` asset names, `installer/__init__.py`, Inno `iscc` comment,
+`pyproject.toml`, `src/drama_studio/__init__.py`, `web/package.json` and root +
+`packages[""]` entries in `web/package-lock.json`), committed as
+`chore: release 0.4.5` (5a33e79), tagged annotated `v0.4.5`, and pushed
+`feat/ardour-export` plus the tag to origin. `scripts/check_release.py --tag
+v0.4.5` passed before tagging; tag push triggers the Installers workflow to
+build/publish the AppImage and Windows Setup assets.
