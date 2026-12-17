@@ -459,6 +459,8 @@ def test_api_stem_voice_and_params(tmp_path):
 
 
 def test_extract_stem_demucs(tmp_path):
+    # This is the real-Demucs smoke; CI's lightweight dev env has no torch.
+    pytest.importorskip("demucs")
     store = ProjectStore(tmp_path / "projects")
     project = store.create("T", "en", SCRIPT, default_engine="fake")
     project.stems = build_stems(project)

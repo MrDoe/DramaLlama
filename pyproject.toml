@@ -25,6 +25,9 @@ dev = [
   "httpx>=0.27",
   "pytest>=8",
   "ruff>=0.6",
+  # Used by reference-voice tests (F0/trim) and the lightweight CI test env;
+  # keep demucs/torch out of the default dev install.
+  "librosa>=0.10",
 ]
 # Audio stack needed for rendering, alignment and stem extraction. The
 # installer pins the exact torch/CUDA wheel channel via installer/pins.json;
