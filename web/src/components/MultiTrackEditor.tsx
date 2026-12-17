@@ -2670,11 +2670,16 @@ export function MultiTrackEditor({
       return;
     }
     setConfirmDeleteCueId(null);
-    if (onDeleteCue) {
-      await onDeleteCue(cue);
-    } else {
-      await api.deleteCue(project.id, cue.id);
-      await onRefresh();
+    try {
+      if (onDeleteCue) {
+        await onDeleteCue(cue);
+      } else {
+        await api.deleteCue(project.id, cue.id);
+        await onRefresh();
+      }
+    } catch {
+      // Keep the cue and its dirty state; the page shows the error.
+      return;
     }
     setCues((prev) => prev.filter((item) => item.id !== cue.id));
     setCueDirty((prev) => {
@@ -2700,6 +2705,24 @@ export function MultiTrackEditor({
       return n;
     });
 
+  const [alignState, setAlignState] = useState<"idle" | "running">("idle");
+  const [alignError, setAlignError] = useState<string | null>(null);
+  const alignToScript = useCallback(async () => {
+    if (alignState !== "idle") return;
+    setAlignState("running");
+    setAlignError(null);
+    try {
+      await api.alignToScript(project.id);
+      await onRefresh();
+    } catch (reason) {
+      setAlignError(
+        reason instanceof Error ? reason.message : "Could not align to script",
+      );
+    } finally {
+      setAlignState("idle");
+    }
+  }, [alignState, project.id, onRefresh]);
+
   if (project.stems.length === 0) {
     return <div className="empty-list">Build stems first, then cut them here.</div>;
   }
@@ -2722,24 +2745,6 @@ export function MultiTrackEditor({
   const selCue = selectedCueId != null ? cues.find((cue) => cue.id === selectedCueId) ?? null : null;
   const selCueSpan = selCue != null ? cueSpans.find((item) => item.cue.id === selCue.id) ?? null : null;
   const selCueMissing = selCue != null ? Boolean(cueAudio[selCue.sfx_id]?.missing) : false;
-
-  const [alignState, setAlignState] = useState<"idle" | "running">("idle");
-  const [alignError, setAlignError] = useState<string | null>(null);
-  const alignToScript = useCallback(async () => {
-    if (alignState !== "idle") return;
-    setAlignState("running");
-    setAlignError(null);
-    try {
-      await api.alignToScript(project.id);
-      await onRefresh();
-    } catch (reason) {
-      setAlignError(
-        reason instanceof Error ? reason.message : "Could not align to script",
-      );
-    } finally {
-      setAlignState("idle");
-    }
-  }, [alignState, project.id, onRefresh]);
 
   let lastScene: number | null = null;
 

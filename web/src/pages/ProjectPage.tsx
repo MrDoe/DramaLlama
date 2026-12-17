@@ -247,12 +247,18 @@ function SunoImportRow({
     undefined,
   );
   const [selectedId, setSelectedId] = useState("");
-  // Show 10 recent clips by default; a search (or "show all") pulls the
-  // full recent library so older tracks can be found quickly.
+  // Show 10 recent clips by default; "show all" pulls the full recent feed
+  // page. A typed query goes to Suno's own search, which covers the whole
+  // library, not just the newest ~100 clips.
   const [showAll, setShowAll] = useState(false);
   const [query, setQuery] = useState("");
   const [stemsOnly, setStemsOnly] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [searchResults, setSearchResults] = useState<
+    SunoLibraryClip[] | null
+  >(null);
+  const [searchPending, setSearchPending] = useState(false);
+  const [searchFailed, setSearchFailed] = useState(false);
 
   useEffect(() => {
     let live = true;
@@ -275,17 +281,54 @@ function SunoImportRow({
     };
   }, [showAll]);
 
+  // Debounced whole-library search; null results fall back to filtering the
+  // fetched recent clips locally.
+  useEffect(() => {
+    const term = query.trim();
+    if (!term) {
+      setSearchResults(null);
+      setSearchPending(false);
+      setSearchFailed(false);
+      return;
+    }
+    let live = true;
+    setSearchPending(true);
+    const timer = setTimeout(() => {
+      api
+        .sunoLibrarySearch(term)
+        .then((data) => {
+          if (!live) return;
+          setSearchResults(data.clips ?? []);
+          setSearchFailed(false);
+          setSearchPending(false);
+        })
+        .catch(() => {
+          if (!live) return;
+          setSearchResults(null);
+          setSearchFailed(true);
+          setSearchPending(false);
+        });
+    }, 350);
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [query]);
+
   const filteredClips = useMemo(() => {
     const term = query.trim().toLowerCase();
-    return (clips ?? []).filter((clip) => {
+    const source = searchResults ?? clips ?? [];
+    return source.filter((clip) => {
       if (!clip.id) return false;
       const label =
         `${clip.title ?? ""} ${clip.created_at ?? ""} ${clip.status ?? ""}`.toLowerCase();
-      if (term && !label.includes(term)) return false;
+      // Server search already matched; only filter locally while results are
+      // pending or the search failed, so the list degrades to the recent feed.
+      if (searchResults === null && term && !label.includes(term)) return false;
       if (stemsOnly && !/stem|instrumental/i.test(label)) return false;
       return true;
     });
-  }, [clips, query, stemsOnly]);
+  }, [clips, query, stemsOnly, searchResults]);
 
   // Bridge offline: hide the picker, rendering still works.
   if (clips === null) return null;
@@ -318,17 +361,20 @@ function SunoImportRow({
           placeholder="Find a Suno track…"
           aria-label={`Search Suno tracks for ${stem.speaker}`}
           disabled={disabled || loading}
-          onChange={(event) => {
-            const value = event.target.value;
-            setQuery(value);
-            if (value.trim() && !showAll) setShowAll(true);
-          }}
+          onChange={(event) => setQuery(event.target.value)}
         />
       </div>
 
       {searching ? (
         <div className="suno-quickresults" role="listbox" aria-label="Matching Suno tracks">
-          {loading ? <span className="panel-sub">loading library…</span> : null}
+          {searchPending ? (
+            <span className="panel-sub">searching library…</span>
+          ) : null}
+          {searchFailed ? (
+            <span className="panel-sub">
+              search unavailable — showing recent files
+            </span>
+          ) : null}
           {filteredClips.slice(0, 8).map((clip) => (
             <button
               type="button"
@@ -346,7 +392,7 @@ function SunoImportRow({
               {clip.duration ? <small>{formatDuration(clip.duration)}</small> : null}
             </button>
           ))}
-          {!loading && filteredClips.length === 0 ? (
+          {!loading && !searchPending && filteredClips.length === 0 ? (
             <span className="panel-sub">no matches</span>
           ) : null}
           {filteredClips.length > 8 ? (
@@ -373,9 +419,11 @@ function SunoImportRow({
           <option value="">
             {loading
               ? "Loading…"
-              : searching
-                ? `${filteredClips.length} match${filteredClips.length === 1 ? "" : "es"}`
-                : "Import from Suno…"}
+              : searchPending
+                ? "Searching…"
+                : searching
+                  ? `${filteredClips.length} match${filteredClips.length === 1 ? "" : "es"}`
+                  : "Import from Suno…"}
           </option>
           {filteredClips.map((clip) => (
             <option key={clip.id} value={clip.id ?? ""}>
@@ -385,7 +433,9 @@ function SunoImportRow({
               {clip.status && clip.status !== "complete" ? ` · ${clip.status}` : ""}
             </option>
           ))}
-          {!showAll ? <option value="__more">Show all recent files…</option> : null}
+          {!showAll && !searching ? (
+            <option value="__more">Show all recent files…</option>
+          ) : null}
         </select>
         <button
           type="button"
@@ -2409,10 +2459,16 @@ export function ProjectPage() {
 
   const refreshProject = useCallback(async () => {
     if (!project) return;
+    const previousScript = project.raw_script;
     try {
       const updated = await api.getProject(project.id);
       setProject(updated);
-      setRawScript(updated.raw_script);
+      // A background job finishing must not discard script edits typed while
+      // it was running. Only adopt the server copy when the editor matched the
+      // previously loaded copy (i.e. there was no unsaved local draft).
+      setRawScript((current) =>
+        current === previousScript ? updated.raw_script : current,
+      );
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not refresh project");
     }
@@ -2723,6 +2779,7 @@ export function ProjectPage() {
         await refreshProject();
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : "Could not save cues");
+        throw reason;
       }
     },
     [project, refreshProject],
@@ -2736,6 +2793,7 @@ export function ProjectPage() {
         await refreshProject();
       } catch (reason) {
         setError(reason instanceof Error ? reason.message : "Could not delete cue");
+        throw reason;
       }
     },
     [project, refreshProject],

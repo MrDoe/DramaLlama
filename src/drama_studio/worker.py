@@ -30,13 +30,20 @@ class JobContext:
     def progress(self, value: float, message: str = "") -> None:
         self._last_progress = value
         self._last_write = time.monotonic()
-        self.queue.progress(self.job.id, value, message)
+        self.queue.progress(
+            self.job.id, value, message, lease_token=self.job.lease_token
+        )
 
     def log(self, message: str) -> None:
-        self.queue.progress(self.job.id, self._last_progress, message)
+        self.queue.progress(
+            self.job.id,
+            self._last_progress,
+            message,
+            lease_token=self.job.lease_token,
+        )
 
     def heartbeat(self) -> None:
-        self.queue.heartbeat(self.job.id)
+        self.queue.heartbeat(self.job.id, lease_token=self.job.lease_token)
 
     def cancelled(self) -> bool:
         return self.queue.is_cancelled(self.job.id)
@@ -82,9 +89,19 @@ class Worker:
         self.recovery_interval_s = recovery_interval_s
         self.heartbeat_interval_s = heartbeat_interval_s
         self._stop = threading.Event()
+        self._active_job_id: str | None = None
 
-    def stop(self) -> None:
+    @property
+    def active_job_id(self) -> str | None:
+        return self._active_job_id
+
+    def stop(self, *, cancel_active: bool = False) -> None:
         self._stop.set()
+        if cancel_active and self._active_job_id is not None:
+            try:
+                self.queue.cancel(self._active_job_id)
+            except KeyError:
+                pass
 
     def run_once(self) -> bool:
         job = self.queue.claim(self.worker_id)
@@ -118,6 +135,13 @@ class Worker:
                 stop.wait(self.poll_interval)
 
     def _execute(self, job: Job) -> None:
+        self._active_job_id = job.id
+        try:
+            self._run_job(job)
+        finally:
+            self._active_job_id = None
+
+    def _run_job(self, job: Job) -> None:
         handler = self.handlers.get(job.type)
         ctx = JobContext(self.queue, job)
         if handler is None:
@@ -125,27 +149,35 @@ class Worker:
                 job.id,
                 f"no handler registered for job type {job.type!r}",
                 retryable=False,
+                lease_token=job.lease_token,
             )
             return
         stop_beat = threading.Event()
         beat = threading.Thread(
-            target=self._keep_lease, args=(job.id, stop_beat), daemon=True
+            target=self._keep_lease,
+            args=(job.id, job.lease_token, stop_beat),
+            daemon=True,
         )
         beat.start()
         try:
             result = handler(job, ctx)
             ctx.check_cancelled()
-            self.queue.complete(job.id, result or {})
+            self.queue.complete(job.id, result or {}, lease_token=job.lease_token)
         except JobCancelled:
-            self.queue.mark_cancelled(job.id)
+            self.queue.mark_cancelled(job.id, lease_token=job.lease_token)
         except PermanentJobError as exc:
-            self.queue.fail(job.id, str(exc), retryable=False)
+            self.queue.fail(
+                job.id, str(exc), retryable=False, lease_token=job.lease_token
+            )
         except Exception:
-            self.queue.fail(job.id, traceback.format_exc(), retryable=True)
+            self.queue.fail(
+                job.id, traceback.format_exc(), retryable=True,
+                lease_token=job.lease_token,
+            )
         finally:
             stop_beat.set()
 
-    def _keep_lease(self, job_id: str, stop: threading.Event) -> None:
+    def _keep_lease(self, job_id: str, lease_token: str | None, stop: threading.Event) -> None:
         """Refresh the lease while a handler sits inside a long engine call.
 
         Recovery reclaims anything quiet for five minutes, and one Breeze take
@@ -156,6 +188,7 @@ class Worker:
         """
         while not stop.wait(self.heartbeat_interval_s):
             try:
-                self.queue.heartbeat(job_id)
+                if not self.queue.heartbeat(job_id, lease_token=lease_token):
+                    return
             except Exception:  # pragma: no cover - a lost lease must not kill the run
                 return

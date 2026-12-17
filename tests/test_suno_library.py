@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import unittest.mock as mock
+from unittest import mock
 
 import numpy as np
 import soundfile as sf
@@ -20,6 +20,9 @@ MARA (cold): You're late.
 
 
 class FakeBridge:
+    def __init__(self):
+        self.download_formats: list[str] = []
+
     def list_library(self, limit=50):
         return {
             "ok": True,
@@ -34,12 +37,27 @@ class FakeBridge:
             ],
         }
 
+    def search_library(self, query, limit=100):
+        return {
+            "ok": True,
+            "clips": [
+                {
+                    "id": "old-clip-9",
+                    "title": f"rain theme ({query})",
+                    "status": "complete",
+                    "duration": 95.0,
+                    "created_at": "2026-03-01T09:00:00Z",
+                }
+            ],
+        }
+
     def wait_for_clip(self, clip_id, timeout_s=120):
         return {"id": clip_id, "status": "complete", "duration": 12.5}
 
     def download(self, clip_id, output_dir, fmt="wav"):
         from pathlib import Path
 
+        self.download_formats.append(fmt)
         path = Path(output_dir) / f"import_{clip_id[-4:]}.wav"
         sf.write(str(path), np.zeros(12_000, dtype=np.float32), 24000)
         return path
@@ -65,7 +83,6 @@ def test_api_suno_library_lists(tmp_path, monkeypatch):
 
 
 def test_api_suno_library_bridge_error_is_502(tmp_path, monkeypatch):
-    from drama_studio.api import create_app
     from drama_studio.suno import SunoError
 
     class FailingBridge(FakeBridge):
@@ -74,6 +91,36 @@ def test_api_suno_library_bridge_error_is_502(tmp_path, monkeypatch):
 
     client = make_api_client(tmp_path, monkeypatch, FailingBridge())
     assert client.get("/api/suno/library").status_code == 502
+
+
+def test_api_suno_library_search_lists(tmp_path, monkeypatch):
+    client = make_api_client(tmp_path, monkeypatch, FakeBridge())
+    response = client.get("/api/suno/library/search", params={"q": "rain"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["clips"][0]["id"] == "old-clip-9"
+
+
+def test_api_suno_library_search_requires_query(tmp_path, monkeypatch):
+    client = make_api_client(tmp_path, monkeypatch, FakeBridge())
+    assert client.get("/api/suno/library/search").status_code == 422
+    assert (
+        client.get("/api/suno/library/search", params={"q": "  "}).status_code
+        == 422
+    )
+
+
+def test_api_suno_library_search_bridge_error_is_502(tmp_path, monkeypatch):
+    from drama_studio.suno import SunoError
+
+    class FailingBridge(FakeBridge):
+        def search_library(self, query, limit=100):
+            raise SunoError("down")
+
+    client = make_api_client(tmp_path, monkeypatch, FailingBridge())
+    response = client.get("/api/suno/library/search", params={"q": "rain"})
+    assert response.status_code == 502
 
 
 def _library_project(tmp_path):
@@ -89,8 +136,9 @@ def test_import_suno_take_attaches_take(tmp_path):
 
     store, project = _library_project(tmp_path)
     stem = next(item for item in project.stems if item.id == "s1-mara")
+    bridge = FakeBridge()
     with mock.patch.object(handler_module, "_STORE", store), mock.patch.object(
-        handler_module, "SunoBridge", lambda *args, **kwargs: FakeBridge()
+        handler_module, "SunoBridge", lambda *args, **kwargs: bridge
     ):
         queue = JobQueue(tmp_path / "jobs.sqlite3")
         job = queue.enqueue(
@@ -103,6 +151,7 @@ def test_import_suno_take_attaches_take(tmp_path):
         finished = queue.get(job.id)
         assert finished.status == "succeeded", finished.error
 
+    assert bridge.download_formats == ["wav"]
     updated = store.get(project.id)
     stem = next(item for item in updated.stems if item.id == "s1-mara")
     assert len(stem.takes) == 1

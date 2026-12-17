@@ -322,12 +322,12 @@ def plan_timeline(
     # Viktoria 1, Andreas 1, Grandmother 1, Viktoria 2, etc.
     _script_positions: dict[str, float] = {}
     if project.alignments:
-        from .cuts import layout_script_order, repair_per_stem_positions
-
         # A cut sheet whose positions are per-stem cursors would stack the scenes,
         # so repair the view first: `None` means script order, and that is what the
         # legacy numbers were standing in for.
         import copy
+
+        from .cuts import layout_script_order, repair_per_stem_positions
 
         _project_view = copy.deepcopy(project)
         _repaired = repair_per_stem_positions(_project_view)

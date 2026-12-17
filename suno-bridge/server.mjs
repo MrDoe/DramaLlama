@@ -418,6 +418,30 @@ async function main() {
         }
       }
 
+      // Full-library title search for the Drama Llama import picker: Suno's
+      // own search over the user's songs, so tracks older than the newest
+      // ~100 feed pages can be found by name. `list_library` only walks the
+      // feed newest-first; this goes through /api/search/ instead.
+      if (req.method === "GET" && url.pathname === "/search") {
+        const query = (
+          url.searchParams.get("q") ||
+          url.searchParams.get("query") ||
+          ""
+        ).trim();
+        if (!query) return send(res, 400, { ok: false, error: "q required" });
+        const limit = Math.max(
+          1,
+          Math.min(100, Number(url.searchParams.get("limit")) || 100),
+        );
+        try {
+          const result = await callTool("search_songs", { query, limit });
+          const clips = extractClips(result.data).map(slimClip);
+          return send(res, 200, { ok: true, clips });
+        } catch (error) {
+          return send(res, 502, { ok: false, error: error.message });
+        }
+      }
+
       // Force the BetterSuno extension to render its Turnstile widget in the
       // Suno tab and hand back a token. Used when a generation attempt failed
       // with "could not be solved automatically": the extension reuses Suno's

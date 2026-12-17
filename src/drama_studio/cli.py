@@ -63,6 +63,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     ensure_dirs()
     bridge_proc = _ensure_suno_bridge() if args.suno_bridge else None
+    worker: Worker | None = None
+    thread: threading.Thread | None = None
 
     if args.worker:
         queue = _queue()
@@ -84,6 +86,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
             log_level=args.log_level,
         )
     finally:
+        if worker is not None:
+            # Ask the active handler to stop, wait briefly for its cooperative
+            # checkpoint, then free resident models. A handler still blocked in
+            # an engine call leaves a recoverable lease for the next start.
+            worker.stop(cancel_active=True)
+            if thread is not None:
+                thread.join(timeout=10)
+        try:
+            from . import handlers as handler_module
+
+            handler_module._MANAGER.unload_all()
+        except Exception:
+            pass
         if bridge_proc is not None and bridge_proc.poll() is None:
             bridge_proc.terminate()
     return 0
@@ -267,20 +282,21 @@ def _ensure_suno_bridge() -> subprocess.Popen | None:
     env.setdefault("SUNO_BRIDGE_PORT", str(port))
     log_path = DATA_DIR / "suno-bridge.log"
     try:
-        log_file = open(log_path, "ab")
+        with open(log_path, "ab") as log_file:
+            try:
+                proc = subprocess.Popen(
+                    ["node", str(script)],
+                    env=env,
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                )
+            except FileNotFoundError:
+                print("warning: node not found; Suno engine will be unavailable",
+                      file=sys.stderr)
+                return None
     except OSError as exc:
         print(f"warning: cannot open {log_path}: {exc}; Suno bridge not started",
               file=sys.stderr)
-        return None
-    try:
-        proc = subprocess.Popen(
-            ["node", str(script)], env=env, stdout=log_file, stderr=subprocess.STDOUT
-        )
-        log_file.close()  # child keeps its own copy; parent must not hold it open
-    except FileNotFoundError:
-        print("warning: node not found; Suno engine will be unavailable",
-              file=sys.stderr)
-        log_file.close()
         return None
     for _ in range(50):
         if _suno_bridge_healthy(port):
@@ -318,7 +334,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
     try:
         worker.run_forever()
     except KeyboardInterrupt:
-        worker.stop()
+        worker.stop(cancel_active=True)
         print("stopped")
     return 0
 
@@ -433,6 +449,39 @@ def cmd_demo_render(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_backup(args: argparse.Namespace) -> int:
+    from .backup import BackupError, create_backup
+    from .store import ProjectStore
+
+    ensure_dirs()
+    store = ProjectStore(PROJECTS_DIR)
+    try:
+        manifest = create_backup(store, args.project_id, args.output)
+    except (BackupError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(
+        f"backed up {manifest['project_id']} "
+        f"({len(manifest['files'])} files) to {args.output}"
+    )
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    from .backup import BackupError, restore_backup
+    from .store import ProjectStore
+
+    ensure_dirs()
+    store = ProjectStore(PROJECTS_DIR)
+    try:
+        project = restore_backup(store, args.archive, replace=args.replace)
+    except (BackupError, ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"restored {project.id}: {project.title}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="drama-llama")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -511,6 +560,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--candidates", type=int, default=2)
     p.add_argument("--seed", type=int, default=42)
     p.set_defaults(func=cmd_demo_render)
+
+    p = sub.add_parser("backup", help="write a project to a portable ZIP archive")
+    p.add_argument("project_id")
+    p.add_argument("-o", "--output", required=True, help="output ZIP path")
+    p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("restore", help="restore a project from a backup ZIP")
+    p.add_argument("archive")
+    p.add_argument(
+        "--replace",
+        action="store_true",
+        help="overwrite an existing project with the same id",
+    )
+    p.set_defaults(func=cmd_restore)
 
     return parser
 

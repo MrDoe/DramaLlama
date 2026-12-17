@@ -522,6 +522,10 @@ export const api = {
     request<{ ok: boolean; clips: SunoLibraryClip[] }>(
       `/suno/library?limit=${limit}`,
     ),
+  sunoLibrarySearch: (query: string, limit = 100) =>
+    request<{ ok: boolean; clips: SunoLibraryClip[] }>(
+      `/suno/library/search?q=${encodeURIComponent(query)}&limit=${limit}`,
+    ),
   updateStem: (
     projectId: string,
     stemId: string,

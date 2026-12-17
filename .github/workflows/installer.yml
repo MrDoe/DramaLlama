@@ -34,6 +34,25 @@ env:
   NODE_VERSION: "22"
 
 jobs:
+  preflight:
+    name: Release preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Check canonical version files and tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            python scripts/check_release.py --tag "$REF_NAME"
+          else
+            python scripts/check_release.py
+          fi
+
   test:
     name: Installer core tests
     runs-on: ubuntu-latest
@@ -54,9 +73,8 @@ jobs:
           tests/test_windows_paths.py -q
       - name: Lint the installer
         run: >-
-          python -m ruff check installer scripts/build_installer.py scripts/build_cosyvoice.py
-          scripts/smoke_cosyvoice.py scripts/convert_cosyvoice_rl.py
-          tests/test_installer.py tests/test_installer_cosyvoice.py tests/test_windows_paths.py
+          python -m ruff check installer scripts tests/test_installer.py
+          tests/test_installer_cosyvoice.py tests/test_windows_paths.py
       - name: Resolve-check the pinned Python stack
         # The unit tests mock uv, so unresolvable pins (wrong torch channel
         # builds, nonexistent package versions) used to reach releases.
@@ -68,7 +86,7 @@ jobs:
 
   linux:
     name: Linux AppImage
-    needs: test
+    needs: [test, preflight]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -101,12 +119,19 @@ jobs:
         working-directory: web
         run: npm ci && npm run build
       - name: Install appimagetool
-        # Optional: without it build_installer.py falls back to a tarball.
+        # Optional on PR/local builds (tarball fallback); required on tag
+        # releases so the primary Linux artifact is never silently missing.
         run: |
-          sudo wget -q -O /usr/local/bin/appimagetool \
-            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
-            || echo "appimagetool download failed; the tarball fallback will be used"
-          sudo chmod +x /usr/local/bin/appimagetool || true
+          if sudo wget -q -O /usr/local/bin/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage; then
+            sudo chmod +x /usr/local/bin/appimagetool
+          else
+            echo "appimagetool download failed" >&2
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              exit 1
+            fi
+            echo "continuing with the tarball fallback"
+          fi
       - name: Build installers
         run: |
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
@@ -362,7 +387,7 @@ jobs:
 
   windows:
     name: Windows installer
-    needs: test
+    needs: [test, preflight]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -410,8 +435,8 @@ jobs:
     # ships disabled while installer/pins.json has no asset hash), so publish
     # the installers even when its verification fails; attach its artifact when
     # it succeeded.
-    if: always() && github.ref_type == 'tag' && needs.linux.result == 'success' && needs.windows.result == 'success'
-    needs: [linux, windows, spatial, spatial-windows, cosyvoice]
+    if: always() && github.ref_type == 'tag' && needs.linux.result == 'success' && needs.windows.result == 'success' && needs.cosyvoice-linux.result == 'success'
+    needs: [preflight, linux, windows, spatial, spatial-windows, cosyvoice, cosyvoice-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write

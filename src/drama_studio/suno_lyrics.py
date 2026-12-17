@@ -28,13 +28,9 @@ deterministic sheet on any failure, so rendering never blocks on the model.
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from .models import Character, Line
-
-if TYPE_CHECKING:  # duck-typed; only needs .chat_stream(...)
-    from .llm import OllamaClient
-
 
 SUNO_LYRICS_SYSTEM_PROMPT = """\
 You format dialogue stems as Suno lyric sheets for an audio drama.

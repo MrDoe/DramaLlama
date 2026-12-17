@@ -22,8 +22,8 @@ from drama_studio.models import (
     StemRenderRequest,
     Take,
 )
-from drama_studio.stems import build_stems
 from drama_studio.sfx import SfxLibrary
+from drama_studio.stems import build_stems
 from drama_studio.store import ProjectStore
 from drama_studio.worker import Worker
 
@@ -138,7 +138,7 @@ def test_character_without_reference_gains_nothing(tmp_path):
 
 
 def test_stem_range_validation():
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError):
         Stem(
             id="s1",
             scene=1,
@@ -246,7 +246,7 @@ def _named_voice_project(tmp_path):
 
 def _run_render(tmp_path, store, project, payload_extra):
     monkeypatch_holder = {}
-    import unittest.mock as mock
+    from unittest import mock
 
     with mock.patch.object(handler_module, "_STORE", store), mock.patch.object(
         handler_module, "_MANAGER", FakeManager(FakeEngine())
@@ -285,7 +285,7 @@ def test_render_uses_named_ref_transcript(tmp_path):
     )
     store.save(stored)
 
-    import unittest.mock as mock
+    from unittest import mock
 
     engine = CapturingEngine()
     with mock.patch.object(handler_module, "_STORE", store), mock.patch.object(
@@ -318,7 +318,7 @@ def test_render_named_ref_without_transcript_fails(tmp_path):
     stored.script.characters["MARA"].references[0].ref_text = None
     store.save(stored)
 
-    import unittest.mock as mock
+    from unittest import mock
 
     with mock.patch.object(handler_module, "_STORE", store), mock.patch.object(
         handler_module, "_MANAGER", FakeManager(FakeEngine())
@@ -345,7 +345,7 @@ def test_render_named_ref_without_transcript_fails(tmp_path):
 
 def test_render_unknown_ref_voice_fails(tmp_path):
     store, project = _named_voice_project(tmp_path)
-    import unittest.mock as mock
+    from unittest import mock
 
     with mock.patch.object(handler_module, "_STORE", store), mock.patch.object(
         handler_module, "_MANAGER", FakeManager(FakeEngine())
@@ -373,7 +373,7 @@ def test_design_reference_with_name_appends(tmp_path):
     project = store.create("Test", "en", SCRIPT)
     character = project.script.characters["MARA"]
     store.save(project)
-    import unittest.mock as mock
+    from unittest import mock
 
     with mock.patch.object(handler_module, "_STORE", store), mock.patch.object(
         handler_module, "_MANAGER", FakeManager(FakeEngine())
@@ -476,7 +476,7 @@ def test_extract_stem_demucs(tmp_path):
         upload_root=sfx_root,
     )
 
-    import unittest.mock as mock
+    from unittest import mock
 
     with mock.patch.object(handler_module, "_STORE", store), mock.patch.object(
         handler_module, "_SFX", library
@@ -727,7 +727,7 @@ def test_unnamed_design_still_registers_the_voice(tmp_path):
         RefVoice(id="voice-1", name="Voice 1", file="refs/mara-voice-1.wav", source="designed")
     ]
     store.save(project)
-    import unittest.mock as mock
+    from unittest import mock
 
     with mock.patch.object(handler_module, "_STORE", store), mock.patch.object(
         handler_module, "_MANAGER", FakeManager(FakeEngine())
@@ -759,7 +759,7 @@ def test_design_keeps_an_edit_made_while_it_was_running(tmp_path):
     vanished. The job had loaded project.json before the save landed and wrote
     its own stale copy back when the GPU finished.
     """
-    import unittest.mock as mock
+    from unittest import mock
 
     store = ProjectStore(tmp_path / "projects")
     project = store.create("Test", "en", SCRIPT)

@@ -237,6 +237,8 @@ def test_suno_engine_generations_use_unique_ids_and_files(tmp_path):
     from drama_studio.engines.suno import SunoEngine
     from drama_studio.models import StemRenderRequest
 
+    formats: list[str] = []
+
     class FakeBridge:
         def generate(self, payload):
             return {"clips": [{"id": "clip-a"}, {"id": "clip-b"}]}
@@ -247,6 +249,7 @@ def test_suno_engine_generations_use_unique_ids_and_files(tmp_path):
         def download(self, clip_id, output_dir, fmt="wav"):
             from pathlib import Path
 
+            formats.append(fmt)
             path = Path(output_dir) / f"{clip_id}.wav"
             sf.write(str(path), np.zeros(1200, dtype=np.float32), 24000)
             return path
@@ -271,6 +274,7 @@ def test_suno_engine_generations_use_unique_ids_and_files(tmp_path):
     assert len(set(ids)) == 4
     assert len(set(files)) == 4
     assert all((tmp_path / file).exists() for file in files)
+    assert formats and set(formats) == {"wav"}
 
 
 SCRIPT = """# LYRICS TEST

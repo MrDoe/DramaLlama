@@ -169,7 +169,7 @@ def _check_patch(patch: dict[str, Any]) -> dict[str, str]:
         if value is None:
             continue  # absent/null: keep the stored value
         if not isinstance(value, str):
-            raise ValueError(f"LLM {key} must be a string")
+            raise ValueError(f"LLM {key} must be a string")  # noqa: TRY004 - API maps ValueError to 400
         if key == "api":
             normalized = value.strip().lower()
             if normalized not in _VALID_APIS:

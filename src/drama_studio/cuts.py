@@ -260,8 +260,7 @@ def repair_missing_estimate_clips(project, directory: Path) -> bool:
                 if segment.size:
                     write_mono(clip, segment, sample_rate)
                     changed = True
-            except Exception:
-                # A damaged take must not make the project unreadable.
+            except Exception:  # noqa: S112 - a damaged take must not hide the project
                 continue
     return changed
 
@@ -287,7 +286,7 @@ def layout_script_order(
 
     # Index segments by line id; multiple segments per line share the first
     # one's slot (matching mixer.py line_starts) and stack in order.
-    by_line: dict[str, list[tuple[AlignedLine, "object"]]] = {}
+    by_line: dict[str, list[tuple[AlignedLine, object]]] = {}
     for alignment in project.alignments.values():
         for seg in alignment.lines:
             by_line.setdefault(seg.line_id, []).append((seg, alignment))

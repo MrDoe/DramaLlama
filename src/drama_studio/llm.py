@@ -107,7 +107,7 @@ def _source_dialogue_lines(raw: str) -> list[str]:
             not text
             or text.startswith(("[", "#", ">", "|", "=", "*", "---", "--"))
             or text.upper() in {"END", "ENDE", "THEEND", "FIN"}
-            or re.match(r"^(?:SCENE|SZENE|ACT|AKT)\s+\d+\b|^(?:INT|EXT)\b", text, re.I)
+            or re.match(r"^(?:SCENE|SZENE|ACT|AKT)\s+\d+\b|^(?:INT|EXT)\b", text, re.IGNORECASE)
         ):
             continue
         candidates.append(text)

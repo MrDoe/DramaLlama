@@ -196,7 +196,6 @@ def _persona_project(client):
 
 
 def test_api_suno_personas_lists(tmp_path, monkeypatch):
-    from drama_studio.suno import SunoError
 
     client = make_api_client(
         tmp_path, monkeypatch, FakeBridge(payload={"ok": True, "own": [{"id": "v1", "name": "Heinrich"}], "followed": []})

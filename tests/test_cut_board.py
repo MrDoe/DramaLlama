@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import json
+
 import numpy as np
-
-from drama_studio.audio import apply_region_effects, read_mono, write_mono
-from drama_studio.models import AlignedLine, AlignmentResult, Take
-
 from test_api_projects import CUT_SCRIPT, make_client
+
+from drama_studio.audio import apply_region_effects, write_mono
+from drama_studio.models import Take
 
 
 def _cut_project(tmp_path):
@@ -52,7 +52,7 @@ def _cut_project(tmp_path):
 
 
 def test_batch_alignment_rebuilds_mix_once(tmp_path):
-    app, client, project, stem, directory = _cut_project(tmp_path)
+    _app, client, project, stem, _directory = _cut_project(tmp_path)
     line_a, line_b = stem.line_ids
     body = {
         "stems": {

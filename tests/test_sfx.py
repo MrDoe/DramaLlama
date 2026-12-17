@@ -159,7 +159,7 @@ def test_cue_patch_keeps_missing_sfx_id(tmp_path):
     machines without that file (e.g. demo SFX missing from ~/Sounds).
     Only a *changed* sfx_id is validated.
     """
-    _, client, sfx_root = make_client(tmp_path)
+    _, client, _sfx_root = make_client(tmp_path)
     project = client.post(
         "/api/projects", json={"title": "Test", "language": "en", "script_text": SCRIPT}
     ).json()
@@ -200,7 +200,6 @@ def test_cue_patch_keeps_missing_sfx_id(tmp_path):
 
 
 def _two_views(tmp_path):
-    import time as _time
 
     root = tmp_path / "sfx"
     root.mkdir()

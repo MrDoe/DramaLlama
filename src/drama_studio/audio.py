@@ -42,8 +42,8 @@ def slice_mono(
     Clamps to the buffer; callers that need validation should check the
     duration first so a silently truncated cut cannot slip through.
     """
-    start = max(0, int(round(start_s * sample_rate)))
-    end = min(len(samples), int(round(end_s * sample_rate)))
+    start = max(0, round(start_s * sample_rate))
+    end = min(len(samples), round(end_s * sample_rate))
     if end <= start:
         return np.zeros(0, dtype=np.float32)
     return np.asarray(samples[start:end], dtype=np.float32)
@@ -72,7 +72,7 @@ def _resample(samples: np.ndarray, ratio: float) -> np.ndarray:
     n = len(samples)
     if n == 0:
         return np.zeros(0, dtype=np.float32)
-    out_len = max(1, int(round(n / ratio)))
+    out_len = max(1, round(n / ratio))
     positions = np.linspace(0, n - 1, out_len, dtype=np.float64)
     lo = np.floor(positions).astype(np.int64)
     hi = np.minimum(lo + 1, n - 1)
@@ -93,11 +93,11 @@ def _dereverb_wiener(samples: np.ndarray, sample_rate: int) -> np.ndarray:
     n = len(data)
     if n < 2048:
         return data.astype(np.float32)
-    from scipy.signal import get_window, stft, istft
+    from scipy.signal import get_window, istft, stft
 
     nperseg = 1024
     win = get_window("hann", nperseg)
-    freqs, times, Zxx = stft(data, fs=max(1, sample_rate), window=win, nperseg=nperseg, noverlap=nperseg // 2, padded=True, boundary="zeros")
+    _freqs, _times, Zxx = stft(data, fs=max(1, sample_rate), window=win, nperseg=nperseg, noverlap=nperseg // 2, padded=True, boundary="zeros")
     mag = np.abs(Zxx)
     # Smooth magnitude over time: reverb tails are persistent, speech isn't.
     # Dilate with a median-ish moving max via rolling mean+max blend.
@@ -155,7 +155,7 @@ def apply_region_effects(
     # Reverb: exponential-decay noise IR convolver, wet/dry by reverb_mix.
     if reverb_mix > 0:
         wet = max(0.0, min(1.0, float(reverb_mix)))
-        ir_len = max(64, int(round(sr * 0.35)))
+        ir_len = max(64, round(sr * 0.35))
         rng = np.random.default_rng(7)
         ir = rng.standard_normal(ir_len).astype(np.float32)
         decay = np.exp(-np.linspace(0.0, 6.0, ir_len, dtype=np.float32))
@@ -170,12 +170,12 @@ def apply_region_effects(
 
     total = len(data)
     if fade_in_s > 0:
-        n = min(total, int(round(fade_in_s * sr)))
+        n = min(total, round(fade_in_s * sr))
         if n > 0:
             ramp = np.linspace(0.0, 1.0, n, dtype=np.float32)
             data[:n] = data[:n] * ramp
     if fade_out_s > 0:
-        n = min(total, int(round(fade_out_s * sr)))
+        n = min(total, round(fade_out_s * sr))
         if n > 0:
             ramp = np.linspace(1.0, 0.0, n, dtype=np.float32)
             data[-n:] = data[-n:] * ramp

@@ -5,18 +5,17 @@ import subprocess
 import uuid
 from pathlib import Path
 
-import httpx
 import soundfile as sf
 
-from ..audio import sha256_text, write_mono
+from ..audio import sha256_text
 from ..models import (
     StemRenderRequest,
     StemRenderResult,
     Take,
 )
-from ..suno import SunoBridge, SunoError
 from ..settings import resolve_suno
 from ..store import slugify
+from ..suno import SunoBridge, SunoError
 from .base import (
     BaseEngine,
     CancelCheck,
@@ -232,25 +231,23 @@ class SunoEngine(BaseEngine):
             # Stem extraction is now manual (Extract Stem button); render
             # downloads the full mix so the user can choose Demucs vs Suno stems.
             download_id = clip_id
+            # Always ask Suno for WAV: the M4A path is not reliably decodable
+            # and an m4a-first request can succeed yet produce unusable audio.
             try:
-                m4a_path = self.bridge.download(download_id, take_dir, "m4a")
-            except SunoError:
-                # Fall back to wav if m4a is unavailable.
-                try:
-                    m4a_path = self.bridge.download(download_id, take_dir, "wav")
-                except SunoError as exc:
-                    message = f"download failed for clip {clip_id}: {exc}"
-                    failures.append(message)
-                    if progress:
-                        progress(0, message)
-                    continue
+                downloaded = self.bridge.download(download_id, take_dir, "wav")
+            except SunoError as exc:
+                message = f"download failed for clip {clip_id}: {exc}"
+                failures.append(message)
+                if progress:
+                    progress(0, message)
+                continue
 
             wav_path = take_dir / f"{slug}-{generation}-{index}.wav"
             try:
-                if m4a_path.suffix.lower() != ".wav":
-                    _convert_to_wav(m4a_path, wav_path)
-                else:
-                    shutil.copy2(m4a_path, wav_path)
+                if downloaded.suffix.lower() != ".wav":
+                    _convert_to_wav(downloaded, wav_path)
+                elif downloaded.resolve() != wav_path.resolve():
+                    shutil.copy2(downloaded, wav_path)
             except Exception as exc:
                 message = f"conversion failed for clip {clip_id}: {exc}"
                 failures.append(message)

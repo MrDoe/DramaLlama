@@ -26,7 +26,6 @@ from .base import (
     EngineInfo,
     EngineNotAvailable,
     ProgressCallback,
-    UnsupportedOperation,
 )
 
 

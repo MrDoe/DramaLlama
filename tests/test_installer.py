@@ -919,6 +919,22 @@ def test_state_roundtrip_and_pending_reboot(tmp_path: Path) -> None:
     assert state.component_status(loaded, "core") == "pending"
 
 
+def test_corrupt_state_is_preserved_and_reported(tmp_path: Path) -> None:
+    paths = InstallPaths.for_prefix(tmp_path / "prefix")
+    paths.ensure()
+    paths.state_file.write_text("{not valid json", encoding="utf-8")
+
+    with pytest.raises(InstallerError, match="preserved"):
+        state.load_state(paths, strict=True)
+
+    backups = list(paths.state_file.parent.glob("install-state.corrupt-*.json"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "{not valid json"
+    assert not paths.state_file.exists()
+    # Non-strict callers still receive None for a missing state file.
+    assert state.load_state(paths) is None
+
+
 def test_location_pointer_written_only_for_custom_prefix(tmp_path: Path, monkeypatch) -> None:
     base = tmp_path / "default"
     monkeypatch.setattr("installer.core.state.default_prefix", lambda: base)
@@ -965,6 +981,41 @@ def _fake_install(tmp_path: Path) -> InstallPaths:
     )
     state.save_state(paths, data)
     return paths
+
+
+def test_payload_activation_replaces_old_app(tmp_path: Path) -> None:
+    from installer.core import app_payload
+
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "old.txt").write_text("old", encoding="utf-8")
+    staging = tmp_path / ".app-new"
+    staging.mkdir()
+    (staging / "new.txt").write_text("new", encoding="utf-8")
+    backup = tmp_path / ".app-old"
+
+    app_payload._activate_payload(staging, app, backup)
+
+    assert (app / "new.txt").read_text(encoding="utf-8") == "new"
+    assert not (app / "old.txt").exists()
+    assert not backup.exists()
+    assert not staging.exists()
+
+
+def test_payload_activation_restores_old_app_on_failure(tmp_path: Path) -> None:
+    from installer.core import app_payload
+
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "old.txt").write_text("old", encoding="utf-8")
+    staging = tmp_path / ".app-missing"
+    backup = tmp_path / ".app-old"
+
+    with pytest.raises(FileNotFoundError):
+        app_payload._activate_payload(staging, app, backup)
+
+    assert (app / "old.txt").read_text(encoding="utf-8") == "old"
+    assert not backup.exists()
 
 
 def test_uninstall_keeps_data_by_default(tmp_path: Path) -> None:

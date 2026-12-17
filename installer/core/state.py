@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .paths import InstallPaths, default_prefix, resolve_prefix
-from .util import read_json, utc_now, write_json
+from .util import InstallerError, utc_now, write_json
 
 STATE_SCHEMA = 1
 
@@ -43,10 +43,40 @@ def new_state(
     }
 
 
-def load_state(prefix: str | Path | InstallPaths) -> dict | None:
+def load_state(prefix: str | Path | InstallPaths, *, strict: bool = False) -> dict | None:
+    """Read install-state.json.
+
+    With ``strict=True`` an unreadable state file is preserved beside the
+    original name and reported, so an install/repair never silently replaces
+    component ownership bookkeeping with defaults.
+    """
     paths = prefix if isinstance(prefix, InstallPaths) else InstallPaths.for_prefix(prefix)
-    data = read_json(paths.state_file, None)
-    return data if isinstance(data, dict) else None
+    path = paths.state_file
+    if not path.exists():
+        return None
+    try:
+        import json
+
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TypeError("state file is not a JSON object")
+        return data
+    except (OSError, ValueError, TypeError) as exc:
+        if not strict:
+            return None
+        stamp = utc_now().replace(":", "").replace("-", "")
+        backup = path.with_name(f"install-state.corrupt-{stamp}.json")
+        try:
+            path.replace(backup)
+        except OSError as move_exc:
+            raise InstallerError(
+                f"install state at {path} is unreadable ({exc}) and could not be "
+                f"moved aside: {move_exc}"
+            ) from move_exc
+        raise InstallerError(
+            f"install state at {path} is unreadable ({exc}); it was preserved at "
+            f"{backup}. Inspect or remove that file, then rerun the installer."
+        ) from exc
 
 
 def save_state(prefix: str | Path | InstallPaths, state: dict) -> Path:

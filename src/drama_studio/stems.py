@@ -91,11 +91,29 @@ def build_stems(project: Project) -> list[Stem]:
                 seed=42 + scene.id * 10,
             )
             old = existing.get((scene.id, speaker))
-            if old and old.text == stem.text and old.instruction == stem.instruction:
-                stem.takes = old.takes
-                # Keep an LLM-upgraded sheet across rebuilds of unchanged stems.
-                if old.suno_lyrics:
-                    stem.suno_lyrics = old.suno_lyrics
+            if old is not None:
+                # Rebuilding stems reconciles script-derived fields; user
+                # choices (reference voice, generation settings, Suno style)
+                # are not script-derived and must survive the rebuild.
+                stem.cfg_scale = old.cfg_scale
+                stem.seed = old.seed
+                stem.ref_voice_id = old.ref_voice_id
+                for field in (
+                    "suno_title",
+                    "suno_tags",
+                    "suno_negative_tags",
+                    "suno_weirdness",
+                    "suno_style_weight",
+                    "suno_audio_weight",
+                    "suno_mv",
+                    "suno_vocal_gender",
+                ):
+                    setattr(stem, field, getattr(old, field))
+                if old.text == stem.text and old.instruction == stem.instruction:
+                    stem.takes = old.takes
+                    # Keep an LLM-upgraded sheet across rebuilds of unchanged stems.
+                    if old.suno_lyrics:
+                        stem.suno_lyrics = old.suno_lyrics
             stems.append(stem)
 
     return stems
