@@ -1088,3 +1088,11 @@ Bumped the seven canonical version files from 0.4.4 to 0.4.5
 `feat/ardour-export` plus the tag to origin. `scripts/check_release.py --tag
 v0.4.5` passed before tagging; tag push triggers the Installers workflow to
 build/publish the AppImage and Windows Setup assets.
+
+After the first tag run, the new general CI failed in the lightweight test env
+because `librosa` was only in the `tts` extra and the real-Demucs smoke ran
+without Demucs installed. Fixed in de4e2f4: `librosa>=0.10` moved into `[dev]`
+and `test_extract_stem_demucs` now `importorskip("demucs")`. CI passed on the
+branch, the old Installers run was cancelled, and the annotated `v0.4.5` tag was
+force-moved to de4e2f4; a fresh Installers run rebuilds/replaces the release
+assets.
