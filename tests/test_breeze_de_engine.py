@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import io
 import struct
 from pathlib import Path
 
 import httpx
 import numpy as np
 import soundfile as sf
-import pytest
 
 from drama_studio.engines.breeze_de import BreezeDeEngine
 
@@ -46,7 +44,6 @@ def test_load_and_design_reference(monkeypatch, tmp_path):
     assert engine.loaded
 
     out = tmp_path / "ref.wav"
-    req = None
     from drama_studio.models import ReferenceRequest
 
     ref_req = ReferenceRequest(

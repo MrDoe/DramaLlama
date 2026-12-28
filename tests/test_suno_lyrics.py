@@ -4,11 +4,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from drama_studio.api import create_app
-from drama_studio.llm import LLMError
+from drama_studio.llm import LLMError, LLMParseError
 from drama_studio.models import Character, Line, ParseReport, Project, Scene, Script
 from drama_studio.stems import build_stems
 from drama_studio.suno_lyrics import (
     check_lyrics_verbatim,
+    check_parenthetical_tags,
     format_suno_lyrics,
     llm_format_suno_lyrics,
     resolve_suno_lyrics,
@@ -75,6 +76,29 @@ def test_deterministic_sanitizes_brackets_and_adds_baseline():
 def test_verbatim_check_flags_paraphrase():
     missing = check_lyrics_verbatim("[cold]\nYou are late.", make_lines())
     assert len(missing) == 3  # none of the three lines match
+
+
+def test_deterministic_sheet_never_uses_parentheses_for_tags():
+    lines = [
+        Line(id="s1-01", scene=1, speaker="MARA", text="Hi.", direction="cold (whisper)")
+    ]
+    lyrics = format_suno_lyrics(lines)
+    assert "[cold whisper]" in lyrics
+    assert "(" not in lyrics and ")" not in lyrics
+    assert check_parenthetical_tags(lyrics) == []
+
+
+def test_llm_sheet_rejected_when_parentheses_used_as_tags():
+    sheet = GOOD_SHEET.replace("[cold, measured]", "(cold, measured)")
+    assert check_parenthetical_tags(sheet) == ["(cold, measured)"]
+    with pytest.raises(LLMParseError, match="background vocals"):
+        llm_format_suno_lyrics(make_lines(), client=StreamClient(chunks=[sheet]))
+
+
+def test_llm_sheet_rejected_when_parentheses_nested_in_tag():
+    sheet = GOOD_SHEET.replace("[cold, measured]", "[cold, (whisper)]")
+    with pytest.raises(LLMParseError, match="background vocals"):
+        llm_format_suno_lyrics(make_lines(), client=StreamClient(chunks=[sheet]))
 
 
 class StreamClient:
@@ -213,6 +237,8 @@ def test_suno_engine_generations_use_unique_ids_and_files(tmp_path):
     from drama_studio.engines.suno import SunoEngine
     from drama_studio.models import StemRenderRequest
 
+    formats: list[str] = []
+
     class FakeBridge:
         def generate(self, payload):
             return {"clips": [{"id": "clip-a"}, {"id": "clip-b"}]}
@@ -223,6 +249,7 @@ def test_suno_engine_generations_use_unique_ids_and_files(tmp_path):
         def download(self, clip_id, output_dir, fmt="wav"):
             from pathlib import Path
 
+            formats.append(fmt)
             path = Path(output_dir) / f"{clip_id}.wav"
             sf.write(str(path), np.zeros(1200, dtype=np.float32), 24000)
             return path
@@ -247,6 +274,7 @@ def test_suno_engine_generations_use_unique_ids_and_files(tmp_path):
     assert len(set(ids)) == 4
     assert len(set(files)) == 4
     assert all((tmp_path / file).exists() for file in files)
+    assert formats and set(formats) == {"wav"}
 
 
 SCRIPT = """# LYRICS TEST

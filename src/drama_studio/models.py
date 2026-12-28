@@ -354,6 +354,9 @@ class Project(BaseModel):
     id: str
     title: str
     language: Language
+    # Optimistic concurrency version. ProjectStore.save refuses to overwrite a
+    # file whose revision is newer than the copy the caller loaded.
+    revision: int = 0
     default_engine: EngineName | None = None
     raw_script: str = ""
     script: Script
@@ -606,6 +609,8 @@ class Job(BaseModel):
     payload: dict[str, Any]
     status: JobStatus = "queued"
     priority: int = 0
+    resource: str = "cpu"
+    depends_on: list[str] = Field(default_factory=list)
     progress: float = 0.0
     message: str = ""
     result: dict[str, Any] | None = None
@@ -613,6 +618,8 @@ class Job(BaseModel):
     attempts: int = 0
     max_attempts: int = 1
     worker_id: str | None = None
+    # Internal fencing token for the current execution; never serialized.
+    lease_token: str | None = Field(default=None, exclude=True)
     cancel_requested: bool = False
     created_at: datetime
     started_at: datetime | None = None

@@ -51,24 +51,75 @@ def test_build_stems_groups_scene_and_speaker():
     assert "SCENE 1 — ROOM" in mara.instruction
 
 
-def test_build_stems_preserves_takes_when_unchanged():
+def test_build_stems_preserves_takes_and_user_settings_when_unchanged():
+    from drama_studio.models import Take
+
+    project = make_project()
+    project.stems = build_stems(project)
+    stem = project.stems[0]
+    take = Take(
+        id="take-1",
+        file="audio/takes/mara.wav",
+        engine="fake",
+        duration_s=4.0,
+        sample_rate=24000,
+        seed=7,
+        selected=True,
+    )
+    stem.takes = [take]
+    stem.ref_voice_id = "voice-1"
+    stem.seed = 123
+    stem.cfg_scale = 3.5
+    stem.suno_title = "Mara's theme"
+    stem.suno_tags = "cold, controlled"
+    stem.suno_negative_tags = "cheerful"
+    stem.suno_weirdness = 40
+    stem.suno_style_weight = 70
+    stem.suno_audio_weight = 15
+    stem.suno_mv = "chirp-hawk"
+    stem.suno_vocal_gender = "f"
+    stem.suno_lyrics = "[cold] You're late."
+
+    rebuilt = build_stems(project)
+    mara = rebuilt[0]
+    assert mara.id == "s1-mara"
+    assert [item.id for item in mara.takes] == ["take-1"]
+    assert mara.ref_voice_id == "voice-1"
+    assert mara.seed == 123
+    assert mara.cfg_scale == 3.5
+    assert mara.suno_title == "Mara's theme"
+    assert mara.suno_tags == "cold, controlled"
+    assert mara.suno_negative_tags == "cheerful"
+    assert mara.suno_weirdness == 40
+    assert mara.suno_style_weight == 70
+    assert mara.suno_audio_weight == 15
+    assert mara.suno_mv == "chirp-hawk"
+    assert mara.suno_vocal_gender == "f"
+    assert mara.suno_lyrics == "[cold] You're late."
+
+
+def test_build_stems_new_text_drops_old_takes_but_keeps_user_settings():
+    from drama_studio.models import Take
+
     project = make_project()
     project.stems = build_stems(project)
     project.stems[0].takes = [
-        # Minimal duck-typed take placeholder is not validated here; real takes
-        # are covered by the engine tests.
+        Take(
+            id="take-1",
+            file="audio/takes/mara.wav",
+            engine="fake",
+            duration_s=4.0,
+            sample_rate=24000,
+            seed=7,
+            selected=True,
+        )
     ]
-    project.stems[0].takes = []
-    rebuilt = build_stems(project)
-    assert rebuilt[0].id == "s1-mara"
-
-
-def test_build_stems_new_text_drops_old_takes():
-    project = make_project()
-    project.stems = build_stems(project)
+    project.stems[0].ref_voice_id = "voice-1"
     project.script.scenes[0].lines[0].text = "You are late."
     rebuilt = build_stems(project)
     assert rebuilt[0].text.startswith("You are late.")
+    assert rebuilt[0].takes == []
+    assert rebuilt[0].ref_voice_id == "voice-1"
 
 
 def _directed_project(*directions: str) -> Project:

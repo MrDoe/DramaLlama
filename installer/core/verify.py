@@ -102,12 +102,18 @@ def verify_files(
     )
     if selection.has(BREEZE_EN):
         model_dir = legacy_breeze_model(home)
-        required = [model_dir / "config.json", model_dir / "model-00001-of-00002.safetensors"]
+        required = [
+            model_dir / "config.json",
+            model_dir / "model-00001-of-00002.safetensors",
+            model_dir / "model-00002-of-00002.safetensors",
+        ]
+        missing = [path.name for path in required if not path.is_file()]
+        detail = str(model_dir) if not missing else f"{model_dir} (missing {', '.join(missing)})"
         checks.append(
             VerifyCheck(
                 "Breeze English",
-                all(path.is_file() for path in required),
-                str(model_dir),
+                not missing,
+                detail,
             )
         )
     if selection.has(BREEZE_DE):

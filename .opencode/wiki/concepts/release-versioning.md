@@ -8,8 +8,9 @@ sourceRefs:
   - src/drama_studio/__init__.py
   - web/package.json
   - web/package-lock.json
+  - scripts/check_release.py
   - .github/workflows/installer.yml
-lastReviewed: 2026-11-21
+lastReviewed: 2026-12-17
 ---
 
 # Release and version bump flow
@@ -32,6 +33,14 @@ like the previous one.
 Do **not** touch the `@jridgewell` (or other dependency) pins in
 `package-lock.json` while bumping; those are upstream resolutions, not the app
 version.
+
+`scripts/check_release.py` is the CI preflight: it compares all canonical
+version files (including both root `package-lock.json` entries), requires the
+current `DramaLlama-<version>` asset names in `INSTALL.md`, and with `--tag vX`
+rejects a mismatched tag before native builds. The Installers workflow's
+`preflight` job gates Linux/Windows builds; tag builds require `appimagetool` to
+download, and the release job depends on `cosyvoice-linux` succeeding as well as
+the Linux/Windows artifacts.
 
 ## Commit and tag order
 

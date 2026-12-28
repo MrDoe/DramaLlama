@@ -487,3 +487,36 @@ def test_build_mix_with_bed(tmp_path):
     assert result.cue_count == 1
     assert result.mp3 is not None
     assert (tmp_path / "mix-test" / result.mp3).exists()
+
+
+def test_plan_timeline_matches_mix_placement(tmp_path):
+    from drama_studio.mixer import TAIL_S, cue_window, plan_timeline
+    from drama_studio.models import AlignedLine, AlignmentResult
+
+    project, _ = make_project(tmp_path)
+    directory = tmp_path / "mix-test"
+    for name in ("a", "b"):
+        sf.write(directory / "lines" / f"{name}.wav", np.zeros(24000, dtype=np.float32), 24000)
+    project.alignments = {
+        "stem": AlignmentResult(
+            stem_id="stem",
+            lines=[
+                AlignedLine(id="a", line_id="s1-01", start_s=0, end_s=1, position_s=0.0),
+                AlignedLine(id="b", line_id="s1-01", start_s=0, end_s=1, position_s=0.0, speed=2.0),
+            ],
+        )
+    }
+    warnings: list[str] = []
+
+    timeline = plan_timeline(project, directory, warnings)
+
+    # Two clips of one line sit back to back, and speed shortens the slot.
+    assert [(s.seg_id, s.position_s, s.duration_s) for s in timeline.segments] == [
+        ("a", 0.0, 1.0),
+        ("b", 1.0, 0.5),
+    ]
+    assert [s.stem_id for s in timeline.segments] == ["stem", "stem"]
+    assert timeline.total_s == 1.5 + TAIL_S
+    cue = Cue(id="c", sfx_id="x", name="x", anchor_line_id="s1-01", offset_s=0.25)
+    assert cue_window(cue, project, timeline) == (0.25, 1.5)
+    assert warnings == []

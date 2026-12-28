@@ -12,6 +12,7 @@ from .models import (
     Scene,
     Script,
 )
+from .script_format import canonicalize_bracket_script
 
 SCENE_RE = re.compile(
     r"^(?:#{1,6}\s*)?(?:(?:SCENE|SZENE|ACT|AKT)\s+\d+\b|(?:INT|EXT)(?:\.|/EXT\.?)?\b)",
@@ -319,8 +320,15 @@ def parse_script(raw: str, language: str = "en", title: str | None = None) -> Pa
     `INT./EXT.` / `SCENE n` headings, `NAME:` and Markdown-bold speaker
     labels, stage directions in brackets, and Markdown cast tables. Anything
     ambiguous is reported instead of guessed.
+
+    Bracket-tagged voice scripts are normalized first by the deterministic
+    canonicalizer in :mod:`drama_studio.script_format`, so both parse buttons
+    split their scenes the same way; no model call is involved.
     """
 
+    canonical = canonicalize_bracket_script(raw)
+    if canonical is not None:
+        raw = canonical
     lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     detected_title = title or ""
     for line in lines:

@@ -137,7 +137,7 @@ def run_install(
                 pass
         return version
 
-    state = load_state(paths) or new_state(
+    state = load_state(paths, strict=True) or new_state(
         app_version=_app_version(),
         installer_version=INSTALLER_VERSION,
         prefix=paths,

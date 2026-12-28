@@ -74,6 +74,25 @@ def stage_payload(source_root: str | Path, destination: str | Path) -> Path:
     return dest
 
 
+def _activate_payload(staging: Path, app: Path, backup: Path) -> None:
+    """Swap a staged payload into place with rollback on failure.
+
+    The old app is renamed rather than deleted first: an interruption before
+    the new directory is active leaves a complete old app in ``backup`` that is
+    restored on failure (and recovered by the next install pass).
+    """
+    if app.exists():
+        remove_tree(backup)
+        app.replace(backup)
+    try:
+        staging.replace(app)
+    except Exception:
+        if not app.exists() and backup.exists():
+            backup.replace(app)
+        raise
+    remove_tree(backup)
+
+
 def install_payload(
     paths: InstallPaths,
     progress: Progress,
@@ -87,9 +106,12 @@ def install_payload(
         return paths.app
     progress.update("payload", 0.05, "Copying the application payload…")
     staging = paths.prefix / ".app-new"
+    backup = paths.prefix / ".app-old"
+    # Recover an interrupted previous swap before touching anything.
+    if not paths.app.exists() and backup.exists():
+        backup.replace(paths.app)
     stage_payload(source, staging)
-    remove_tree(paths.app)
-    staging.replace(paths.app)
+    _activate_payload(staging, paths.app, backup)
     progress.update("payload", 1.0, "App payload ready")
     return paths.app
 

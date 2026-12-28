@@ -4,10 +4,12 @@ tags: [gpu, vram, breeze, chatterbox, whisper, ollama]
 sourceRefs:
   - src/drama_studio/handlers.py
   - src/drama_studio/worker.py
+  - src/drama_studio/jobs.py
+  - src/drama_studio/api.py
   - src/drama_studio/aligner.py
   - src/drama_studio/spatial.py
   - scripts/smoke_breeze.py
-lastReviewed: 2026-11-21
+lastReviewed: 2026-12-17
 ---
 
 # GPU serialization
@@ -29,6 +31,17 @@ Chatterbox's container is started on demand and stopped after every render, so
 its VRAM is not held between jobs. Staging
 ([[concepts/spatial-stage-rendering]]) is pure CPU and deliberately outside
 this queue.
+
+As of the trusted-production tranche, the constraint is enforced beyond one
+worker process: jobs classified as `resource='gpu'` acquire a SQLite
+`resource_leases` row at claim time and release it on completion/failure/
+cancellation/recovery. A second worker process cannot claim another GPU job
+while that row exists. API-side local-LLM calls acquire the same lease via
+`local_llm_gate()` (and refuse when any GPU job is queued or running); cloud and
+deterministic LLM paths skip the gate. API leases expire after 15 minutes and
+streaming parse releases its lease in the generator's `finally`. `Worker.shutdown`
+via `cmd_serve` cancels active work cooperatively, unloads resident engines, and
+stops the Suno bridge when the server exits.
 
 ## Preflight
 

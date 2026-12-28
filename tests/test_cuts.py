@@ -9,7 +9,6 @@ from drama_studio.cuts import (
     pick_selected_take,
     safe_filename,
     scale_window,
-    seed_positions,
     validate_cut,
 )
 from drama_studio.models import AlignedLine, AlignmentResult, Take

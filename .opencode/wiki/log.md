@@ -965,3 +965,134 @@ so staging works out of the box.
 LAPACKE (use the official package), MSVC asked for C11 makes SAF pick `_Complex`
 types it lacks, and the shim exported symbols with a GCC-only attribute. This
 closes the "Open" point of the previous entry.
+
+## [2026-11-27] implement | Bracket-script parse and bracket-only Suno tags
+
+The LLM parse of a `[Voice: …]` / `=== SCENE CHANGE: … ===` script silently
+dropped 31 of 81 dialogue lines while reporting coverage 1.0: the verbatim
+gate only checked precision. `script_format.py` now normalizes that grammar
+deterministically (no model call on either parse endpoint), and
+`parse_normalized()` has an opt-in recall gate for dropped source lines.
+Suno direction tags are now strictly `[...]`: parentheses mean background
+vocals in Suno, so tag cleaning strips them and LLM sheets with `(...)` are
+rejected in favour of the deterministic sheet. 530 tests pass.
+
+Wiki lint after the update: 0 orphans, 0 dangling links, 0 dead sourceRefs;
+26 pages remain stale against the 2026-11-27 commits plus these uncommitted
+edits. New concept linked from `script-to-stem-pipeline`.
+
+## [2026-11-27] fix | Auto-cutting imported Suno stems
+
+Imported Suno takes got estimated cut windows but no `lines/*.wav` clips, so
+the mixer and Cut board had nothing to play. `_estimate_alignment()` now slices
+the take into real line clips; render, realign and library import all pass the
+take path. `cuts.repair_missing_estimate_clips()` regenerates missing slices
+for existing estimate sheets on project load.
+
+## [2026-11-28] implement | Suno voices, scene outline, Cut/Stage scene link
+
+Suno-mode Voices can now create a persona from an existing library song/track
+(bridge `POST /personas`, API `POST /api/suno/personas`) and assign it, or pick
+an existing Suno Voice. Script shows a parsed scene outline. Cut's Scene
+dropdown zooms/filters the timeline and shares its selection with the Stage
+board. Verified live in Firefox: scene outline, persona + clip pickers,
+Cut zoom 328% on scene 2, and scene selection round-tripping between Cut and
+Stage. Web build and 534 tests green.
+
+## [2026-11-28] fix | Deterministic parse also splits bracket scripts
+
+`parse_script()` now runs the same deterministic bracket canonicalizer as the
+LLM parse path, so "Save & parse" and "LLM parse" both split
+`=== SCENE CHANGE ===` scripts into scenes. Verified on a copy of
+`untitled-drama-2a8bd9`: both endpoints return 5 scenes / 86 lines / 0 warnings.
+The user's live :8770 process predates the fix and needs a restart.
+
+## [2026-11-28] fix | Re-cut Suno voice switches from the main script
+
+`PATCH /stems/{id}/take` now queues a forced `stem.realign` whenever a Suno
+voice is selected, so new audio gets fresh cuts and line clips instead of
+keeping the previous take's windows; `realign_stem` replaces even manual sheets
+when `force` is set. Verified on a copy of `untitled-drama-2a8bd9`:
+switching a take produced job payload `force=True`, an `estimate` sheet bound to
+the new take, and new line clips.
+
+## [2026-11-28] implement | Scene selection in the Stems step
+
+The render queue now has the same Scene dropdown as Cut and Stage, bound to the
+shared selection. It filters the scene cards and limits "Generate all" to the
+visible stems. Verified live: selecting scene 2 left only that scene's cards,
+and Cut's dropdown plus Stage's active tab both followed the selection.
+
+## [2026-12-04] implement | Ardour 9 export
+
+Export to Ardour on the Cut board. Verified by rendering exports of all local
+projects with `ardour9-export` and comparing with their mixes, and by a live
+browser check. Not yet opened in the Ardour GUI.
+
+## [2026-12-04] ingest | Suno whole-library search on the Stems page
+
+Import picker on the Stems step could only filter the newest ~100 feed clips.
+Added `GET /search?q=` to suno-bridge (upstream `search_songs` over the user's
+whole library) → `SunoBridge.search_library` → `GET /api/suno/library/search`
+→ debounced server-side search in `SunoImportRow`, with graceful fallback to
+local filtering of the recent feed when the search fails. Tests added in
+`tests/test_suno.py` and `tests/test_suno_library.py`; full suite green.
+
+## [2026-12-17] implement | Trusted production core: revisions, leases, safe swaps, CI
+
+Added revisioned `ProjectStore.save/update` with cross-process locks,
+409 `RevisionConflict`, and `.deleted` tombstones; migrated long-job merges
+(`_save_job_result`, `_save_character`, realign re-check, Suno music append,
+mix freshness by input revision). Fenced job executions with `lease_token`,
+transactional cancel-aware/exhaustion-aware stale recovery, and SQL project job
+queries (dropping the 200-job cap). Hardened mix invalidation, stem rebuild
+setting preservation/alignment pruning, WAV-only Suno downloads, frontend draft
+preservation and cue error propagation, and two-phase installer payload swaps.
+Added general CI workflow, Vitest timeline/cue tests, and regression tests for
+all of the above; Ruff clean across src/tests/installer/scripts.
+
+## [2026-12-17] implement | Queue scopes/dependencies/GPU lease and release preflight
+
+`JobQueue` now derives active scope keys with a partial unique index and request
+fingerprints (same input returns the existing job, different input raises
+`JobConflict` → 409 `active_job_conflict`), supports `depends_on` so mix/export/
+preview wait for active media jobs instead of overtaking them by priority, and
+serializes GPU work via SQLite `resource_leases` across workers and API local-LLM
+calls (queued GPU jobs block API leases; API leases expire after 15 minutes).
+Local LLM parse/lyrics/style acquire the shared gate; streamed parse releases in
+`finally`; `cmd_serve` stops/cancels the worker, joins briefly, unloads engines
+and stops the Suno bridge. Installer `load_state(strict=True)` preserves corrupt
+state; Breeze verify checks both model shards. Added
+`scripts/check_release.py` + preflight gate, required appimagetool and
+`cosyvoice-linux` on tag releases. Tests added across jobs/API/installer; full
+backend suite green.
+
+## [2026-12-17] implement | Stable script IDs and project backup/restore
+
+`store.reparse()` now reconciles old/new scripts (`reconcile.py`): matched lines
+keep IDs (`(speaker,text,direction)` + same-speaker pairing inside replace
+blocks), new lines get never-reused `s<scene>-x<random>` IDs, and matched scenes
+keep IDs through heading `SequenceMatcher`; repeated reparses are stable. Added
+`backup.py` + `drama-llama backup <id> -o zip` / `restore zip [--replace]` with
+manifest, traversal/symlink rejection, model validation, atomic swap under the
+project lock and tombstone clearing. Tests in `test_reconciliation.py` and
+`test_backup.py`; full suite green.
+
+## [2026-12-17] release | v0.4.5
+
+Bumped the seven canonical version files from 0.4.4 to 0.4.5
+(`INSTALL.md` asset names, `installer/__init__.py`, Inno `iscc` comment,
+`pyproject.toml`, `src/drama_studio/__init__.py`, `web/package.json` and root +
+`packages[""]` entries in `web/package-lock.json`), committed as
+`chore: release 0.4.5` (5a33e79), tagged annotated `v0.4.5`, and pushed
+`feat/ardour-export` plus the tag to origin. `scripts/check_release.py --tag
+v0.4.5` passed before tagging; tag push triggers the Installers workflow to
+build/publish the AppImage and Windows Setup assets.
+
+After the first tag run, the new general CI failed in the lightweight test env
+because `librosa` was only in the `tts` extra and the real-Demucs smoke ran
+without Demucs installed. Fixed in de4e2f4: `librosa>=0.10` moved into `[dev]`
+and `test_extract_stem_demucs` now `importorskip("demucs")`. CI passed on the
+branch, the old Installers run was cancelled, and the annotated `v0.4.5` tag was
+force-moved to de4e2f4; a fresh Installers run rebuilds/replaces the release
+assets.

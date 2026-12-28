@@ -125,6 +125,11 @@ function sharedSunoPersonas(): Promise<SunoPersonas> {
   return personasRequest;
 }
 
+/** Drop the shared list after creating a voice so pickers refetch it. */
+export function clearSunoPersonas(): void {
+  personasRequest = null;
+}
+
 export const api = {
   listProjects: () => request<ProjectSummary[]>("/projects"),
   getProject: (id: string) => request<Project>(`/projects/${id}`),
@@ -328,6 +333,11 @@ export const api = {
       bridge?: string;
     }>("/suno/status"),
   sunoPersonas: () => sharedSunoPersonas(),
+  createSunoPersona: (name: string, clipId: string) =>
+    request<{ ok: boolean; persona: SunoPersona }>("/suno/personas", {
+      method: "POST",
+      body: JSON.stringify({ name, clip_id: clipId }),
+    }),
   sunoPersonaClip: (personaId: string) =>
     request<{ ok: boolean; persona: Record<string, unknown> }>(
       `/suno/personas/${encodeURIComponent(personaId)}`,
@@ -354,6 +364,8 @@ export const api = {
     }),
   renderMix: (projectId: string) =>
     request<Job>(`/projects/${projectId}/mix`, { method: "POST" }),
+  exportArdour: (projectId: string) =>
+    request<Job>(`/projects/${projectId}/export/ardour`, { method: "POST" }),
   stageCapabilities: () => request<StageCapabilities>("/stage/capabilities"),
   getStage: (projectId: string) =>
     request<StageResponse>(`/projects/${projectId}/stage`),
@@ -509,6 +521,10 @@ export const api = {
   sunoLibrary: (limit = 500) =>
     request<{ ok: boolean; clips: SunoLibraryClip[] }>(
       `/suno/library?limit=${limit}`,
+    ),
+  sunoLibrarySearch: (query: string, limit = 100) =>
+    request<{ ok: boolean; clips: SunoLibraryClip[] }>(
+      `/suno/library/search?q=${encodeURIComponent(query)}&limit=${limit}`,
     ),
   updateStem: (
     projectId: string,

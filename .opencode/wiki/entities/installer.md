@@ -12,7 +12,7 @@ sourceRefs:
   - scripts/build_installer.py
   - .github/workflows/installer.yml
   - INSTALL.md
-lastReviewed: 2026-11-21
+lastReviewed: 2026-12-17
 ---
 
 # Installer
@@ -53,6 +53,14 @@ package is treated as a namespace.
 - `engines.py` — Breeze repo/EN/DE, Docker detection/elevation, Chatterbox
   image pull, container creation and health check.
 - `app_payload.py` — stages/copies the app tree and writes `NOTICE.md`.
+  `install_payload()` swaps via `.app-new` / `.app-old` and restores the old app
+  if activation fails (an interrupted previous swap is recovered on next run).
+- `state.py` — strict `load_state(..., strict=True)` preserves a corrupt
+  `install-state.json` as `install-state.corrupt-<stamp>.json` and stops with an
+  actionable error; `run_install` uses strict loading so bookkeeping is never
+  silently replaced.
+- `verify.py` — Breeze English checks both model shards; file/import/server
+  checks as before.
 - `launchers.py` — Linux `.desktop` + `bin/` wrappers, Windows `.cmd`, env.
 - `verify.py` — file checks plus an import smoke test and a server boot probe.
 - `uninstall.py` — removal with `keep_data` / `purge_models`.

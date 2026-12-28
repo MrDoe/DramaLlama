@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -13,10 +11,10 @@ from typing import Any
 
 from . import config
 from .aligner import WhisperAligner
+from .ardour_export import export_ardour
 from .config import DATA_DIR, PROJECTS_DIR
 from .cuts import (
     freeze_legacy_cuts,
-    normalize_alignment,
     pick_selected_take,
     remap_removed_cuts,
 )
@@ -227,21 +225,24 @@ def _save_job_result(
 
     A stem render runs for minutes. Writing back the copy it loaded at the start
     silently reverts anything the user did meanwhile, because project.json is
-    one file and the last writer wins. Only the rendered stem, and the alignment
-    this job actually produced, are taken from our copy.
+    one file and the last writer wins. Only the render-owned fields (takes and
+    generated Suno lyrics) and the alignment this job actually produced are
+    taken from our copy; reference/seed/Suno settings remain the fresh values.
     """
-    fresh = _load_project(project.id)
-    if stem_id is not None:
-        mine = next((item for item in project.stems if item.id == stem_id), None)
-        if mine is not None:
-            for index, item in enumerate(fresh.stems):
-                if item.id == stem_id:
-                    fresh.stems[index] = mine
-                    break
-    if alignment_key is not None and alignment_key in project.alignments:
-        fresh.alignments[alignment_key] = project.alignments[alignment_key]
-    fresh.mix_stale = project.mix_stale
-    return _STORE.save(fresh)
+    def mutate(fresh: Project) -> None:
+        if stem_id is not None:
+            mine = next((item for item in project.stems if item.id == stem_id), None)
+            if mine is not None:
+                for item in fresh.stems:
+                    if item.id == stem_id:
+                        item.takes = mine.takes
+                        item.suno_lyrics = mine.suno_lyrics
+                        break
+        if alignment_key is not None and alignment_key in project.alignments:
+            fresh.alignments[alignment_key] = project.alignments[alignment_key]
+        fresh.mix_stale = fresh.mix_stale or project.mix_stale
+
+    return _STORE.update(project.id, mutate)
 
 
 def _save_character(project_id: str, speaker: str, mutate) -> Project:
@@ -254,11 +255,12 @@ def _save_character(project_id: str, speaker: str, mutate) -> Project:
     Re-loading and replaying only this speaker's character keeps their edits.
     Observed in the browser: three of four voice directions vanished this way.
     """
-    fresh = _load_project(project_id)
-    character = fresh.script.characters.get(speaker)
-    if character is not None:
-        mutate(character)
-    return _STORE.save(fresh)
+    def apply(fresh: Project) -> None:
+        character = fresh.script.characters.get(speaker)
+        if character is not None:
+            mutate(character)
+
+    return _STORE.update(project_id, apply)
 
 
 def _cosyvoice_segments(
@@ -305,9 +307,11 @@ def _cosyvoice_segments(
                 notes.append(f"Line directions were not applied: {exc}")
             else:
                 project.direction_styles.update(styles)
-                fresh = _load_project(project.id)
-                fresh.direction_styles.update(styles)
-                _STORE.save(fresh)
+
+                def save_styles(fresh: Project) -> None:
+                    fresh.direction_styles.update(styles)
+
+                _STORE.update(project.id, save_styles)
     segments = delivery_segments(
         stem, lines, project.direction_styles, project.language
     )
@@ -814,7 +818,12 @@ def render_stem(job: Job, ctx: JobContext) -> dict[str, Any]:
             # so estimate timings by word count and mark them low-confidence.
             ctx.progress(0.78, "estimating line timing (no vocal stem)")
             alignment = _estimate_alignment(
-                stem.id, selected.duration_s, lines, take_id=selected.id
+                stem.id,
+                selected.duration_s,
+                lines,
+                take_id=selected.id,
+                take_path=directory / selected.file,
+                output_dir=directory,
             )
             from .cuts import seed_positions
 
@@ -887,26 +896,46 @@ def _estimate_alignment(
     duration_s: float,
     lines: list[Line],
     take_id: str | None = None,
+    *,
+    take_path: str | Path | None = None,
+    output_dir: str | Path | None = None,
 ) -> AlignmentResult:
     """Proportional timing for audio the aligner cannot trust.
 
     Used when a Suno take is a full mix (vocal separation is a paid feature):
     each line gets a slice of the clip proportional to its word count, with a
     low confidence so the UI flags it as an estimate rather than a cut.
+
+    An estimate is still a cut: when the take and project directory are given,
+    the audio is sliced into ``lines/<line_id>.wav`` just like Whisper does.
+    Without those files the cut sheet exists but the mixer finds no line clips
+    and the stem is silent — the "auto cutting did nothing" symptom on
+    imported Suno stems.
     """
+    audio: tuple[Any, int] | None = None
+    if take_path is not None and output_dir is not None:
+        try:
+            from .audio import read_mono
+
+            audio = read_mono(Path(take_path))
+        except Exception:
+            audio = None
+
     weights = [max(1, len(line.text.split())) for line in lines]
     total = sum(weights) or 1
     cursor = 0.0
     aligned: list[AlignedLine] = []
     for line, weight in zip(lines, weights, strict=False):
         span = duration_s * weight / total
+        start = round(cursor, 2)
+        end = round(cursor + span, 2)
         aligned.append(
             AlignedLine(
                 id=line.id,
                 line_id=line.id,
                 take_id=take_id,
-                start_s=round(cursor, 2),
-                end_s=round(cursor + span, 2),
+                start_s=start,
+                end_s=end,
                 # None, not `cursor`: this is a slice of one take, and the take
                 # is only one speaker's share of one scene. A position here would
                 # be read as a slot on the project timeline and stack the scenes.
@@ -915,6 +944,18 @@ def _estimate_alignment(
                 fallback=True,
             )
         )
+        if audio is not None:
+            from .audio import slice_mono, write_mono
+            from .cuts import safe_filename
+
+            samples, sample_rate = audio
+            segment = slice_mono(samples, sample_rate, start, end)
+            if segment.size:
+                write_mono(
+                    Path(output_dir) / "lines" / f"{safe_filename(line.id)}.wav",
+                    segment,
+                    sample_rate,
+                )
         cursor += span
     return AlignmentResult(stem_id=stem_id, lines=aligned, aligner="estimate")
 
@@ -953,9 +994,17 @@ def realign_stem(job: Job, ctx: JobContext) -> dict[str, Any]:
     if selected is None:
         raise PermanentJobError("stem has no selected take")
     # A queued realign must not clobber newer manual trims: if the cut sheet
-    # became manual (or mixed-take) after the job was queued, keep it.
+    # became manual (or mixed-take) after the job was queued, keep it. A voice
+    # switch in a Suno project queues with force=True: the new take's audio
+    # needs fresh cuts from the main script, so the old sheet must be replaced.
+    forced = bool(job.payload.get("force"))
     existing = project.alignments.get(stem.id)
-    if existing is not None and existing.lines and existing.aligner == "manual":
+    if (
+        not forced
+        and existing is not None
+        and existing.lines
+        and existing.aligner == "manual"
+    ):
         ctx.progress(1.0, "alignment kept (manual edits beat queued realign)")
         return existing.model_dump(mode="json")
     lines = _lines_for_stem(project, stem.line_ids)
@@ -966,14 +1015,33 @@ def realign_stem(job: Job, ctx: JobContext) -> dict[str, Any]:
     if selected.engine == "suno" and not selected.vocal_isolated:
         ctx.progress(0.2, "estimating line timing (no vocal stem)")
         alignment = _estimate_alignment(
-            stem.id, selected.duration_s, lines, take_id=selected.id
+            stem.id,
+            selected.duration_s,
+            lines,
+            take_id=selected.id,
+            take_path=directory / selected.file,
+            output_dir=directory,
         )
         from .cuts import seed_positions
 
         seed_positions(alignment)
-        project.alignments[stem.id] = alignment
-        project.mix_stale = True
-        _STORE.save(project)
+        committed = {"alignment": alignment}
+
+        def save_estimate(fresh: Project) -> None:
+            current = fresh.alignments.get(stem.id)
+            if (
+                not forced
+                and current is not None
+                and current.lines
+                and current.aligner == "manual"
+            ):
+                committed["alignment"] = current
+                return
+            fresh.alignments[stem.id] = alignment
+            fresh.mix_stale = True
+
+        _STORE.update(project.id, save_estimate)
+        alignment = committed["alignment"]
         ctx.progress(1.0, "alignment ready (estimated)")
         return alignment.model_dump(mode="json")
 
@@ -992,9 +1060,24 @@ def realign_stem(job: Job, ctx: JobContext) -> dict[str, Any]:
     from .cuts import seed_positions
 
     seed_positions(alignment)
-    project.alignments[stem.id] = alignment
-    project.mix_stale = True
-    _STORE.save(project)
+    committed = {"alignment": alignment}
+
+    def save_alignment(fresh: Project) -> None:
+        # A manual edit saved while Whisper ran wins over this queued realign.
+        current = fresh.alignments.get(stem.id)
+        if (
+            not forced
+            and current is not None
+            and current.lines
+            and current.aligner == "manual"
+        ):
+            committed["alignment"] = current
+            return
+        fresh.alignments[stem.id] = alignment
+        fresh.mix_stale = True
+
+    _STORE.update(project.id, save_alignment)
+    alignment = committed["alignment"]
     ctx.progress(1.0, "alignment ready")
     return alignment.model_dump(mode="json")
 
@@ -1033,20 +1116,17 @@ def import_suno_take(job: Job, ctx: JobContext) -> dict[str, Any]:
 
     ctx.progress(0.4, "downloading Suno clip")
     try:
-        m4a_path = bridge.download(clip_id, take_dir, "m4a")
-    except SunoError:
-        try:
-            m4a_path = bridge.download(clip_id, take_dir, "wav")
-        except SunoError as exc:
-            raise PermanentJobError(f"Suno download failed: {exc}") from exc
+        downloaded = bridge.download(clip_id, take_dir, "wav")
+    except SunoError as exc:
+        raise PermanentJobError(f"Suno download failed: {exc}") from exc
     uid = uuid.uuid4().hex[:8]
     slug = slugify(f"{stem.id}-import")[:40]
     wav_path = take_dir / f"{slug}-{uid}.wav"
     try:
-        if m4a_path.suffix.lower() != ".wav":
-            _convert_to_wav(m4a_path, wav_path)
-        else:
-            shutil.copy2(m4a_path, wav_path)
+        if downloaded.suffix.lower() != ".wav":
+            _convert_to_wav(downloaded, wav_path)
+        elif downloaded.resolve() != wav_path.resolve():
+            shutil.copy2(downloaded, wav_path)
     except Exception as exc:
         raise PermanentJobError(f"audio conversion failed: {exc}") from exc
 
@@ -1100,7 +1180,12 @@ def import_suno_take(job: Job, ctx: JobContext) -> dict[str, Any]:
         else:
             ctx.progress(0.8, "estimating line timing (imported Suno mix)")
             alignment = _estimate_alignment(
-                stem.id, duration, lines, take_id=take.id
+                stem.id,
+                duration,
+                lines,
+                take_id=take.id,
+                take_path=wav_path,
+                output_dir=directory,
             )
             from .cuts import seed_positions
 
@@ -1234,20 +1319,16 @@ def extract_stem(job: Job, ctx: JobContext) -> dict[str, Any]:
                     break
 
         def _download(clip_id: str, dst: Path) -> Path:
-            m4a_path = None
             try:
-                m4a_path = SunoBridge().download(clip_id, take_dir, "m4a")
-            except SunoError:
-                try:
-                    m4a_path = SunoBridge().download(clip_id, take_dir, "wav")
-                except SunoError as exc:
-                    raise PermanentJobError(f"Suno download failed: {exc}") from exc
+                downloaded = SunoBridge().download(clip_id, take_dir, "wav")
+            except SunoError as exc:
+                raise PermanentJobError(f"Suno download failed: {exc}") from exc
             wav_path = dst
             try:
-                if m4a_path.suffix.lower() != ".wav":
-                    _convert_to_wav(m4a_path, wav_path)
-                else:
-                    shutil.copy2(m4a_path, wav_path)
+                if downloaded.suffix.lower() != ".wav":
+                    _convert_to_wav(downloaded, wav_path)
+                elif downloaded.resolve() != wav_path.resolve():
+                    shutil.copy2(downloaded, wav_path)
             except Exception as exc:
                 raise PermanentJobError(f"audio conversion failed: {exc}") from exc
             return wav_path
@@ -1421,21 +1502,47 @@ def suno_generate(job: Job, ctx: JobContext) -> dict[str, Any]:
 
     if not tracks:
         raise PermanentJobError("Suno clips finished but no audio could be downloaded")
-    _STORE.save(project)
+
+    def save_tracks(fresh: Project) -> None:
+        existing = {(t.clip_id, t.file) for t in fresh.suno}
+        for track in tracks:
+            if (track.clip_id, track.file) not in existing:
+                fresh.suno.append(track)
+                existing.add((track.clip_id, track.file))
+
+    _STORE.update(project.id, save_tracks)
     ctx.progress(1.0, "Suno music ready")
     return {"tracks": [track.model_dump(mode="json") for track in tracks]}
 
 
 def mix_project(job: Job, ctx: JobContext) -> dict[str, Any]:
     project = _load_project(job.payload["project_id"])
+    source_revision = project.revision
     directory = _STORE.project_dir(project.id)
     ctx.progress(0.1, "building dialogue timeline")
     result = build_mix(project, directory, _SFX.get)
-    project.mix = result
-    project.mix_stale = False
-    _STORE.save(project)
+
+    def save_mix(fresh: Project) -> None:
+        fresh.mix = result
+        # Only the exact input revision may clear the stale flag. If the user
+        # edited cuts/settings while the mix rendered, this master is old.
+        fresh.mix_stale = fresh.revision != source_revision
+
+    _STORE.update(project.id, save_mix)
     ctx.progress(1.0, "mix ready")
     return result.model_dump(mode="json")
+
+
+def export_ardour_project(job: Job, ctx: JobContext) -> dict[str, Any]:
+    project = _load_project(job.payload["project_id"])
+    directory = _STORE.project_dir(project.id)
+    ctx.progress(0.1, "writing the Ardour session")
+    try:
+        result = export_ardour(project, directory, _SFX.get)
+    except ValueError as exc:
+        raise PermanentJobError(str(exc)) from exc
+    ctx.progress(1.0, "Ardour session ready")
+    return result
 
 
 def mix_preview_scene(job: Job, ctx: JobContext) -> dict[str, Any]:
@@ -1499,6 +1606,7 @@ def default_handlers() -> dict[str, Handler]:
         "stem.realign": realign_stem,
         "suno.generate": suno_generate,
         "mix.render": mix_project,
+        "export.ardour": export_ardour_project,
         "mix.preview_scene": mix_preview_scene,
         "engine.unload": unload_engines,
     }

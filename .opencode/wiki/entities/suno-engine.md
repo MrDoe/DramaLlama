@@ -6,7 +6,7 @@ sourceRefs:
   - src/drama_studio/suno.py
   - src/drama_studio/handlers.py
   - suno-bridge/server.mjs
-lastReviewed: 2026-11-21
+lastReviewed: 2026-11-28
 ---
 
 # Suno engine
@@ -34,6 +34,13 @@ it calls the local BetterSuno bridge (`SunoBridge`).
   The voice picker lives in the **Render** card (persona, vocal gender, song
   title and style tags are saved per stem with `PATCH`); the Cast panel only
   shows the badge. `design_reference()` is unsupported.
+- A voice can also be **created from an existing Suno song/track**: the Voices
+  step offers "Create voice from a Suno song/track", which picks a library clip
+  and calls `POST /api/suno/personas` → bridge `POST /personas` →
+  `create_persona(is_voice_recording=true)`, then assigns the new persona to the
+  character. The picker and creator live in `SunoVoicePanel`; after creation it
+  clears the shared personas cache and broadcasts `suno-personas-changed` so
+  every picker refetches. The Script step also shows a parsed scene outline.
 - `bettersuno-mcp` is a pinned git subproject (`third_party/bettersuno-mcp`);
   the bridge resolves it via `suno-bridge/node_modules` and falls back to
   `~/code/bettersuno-mcp`. Only one process may own `ws://127.0.0.1:9423` —

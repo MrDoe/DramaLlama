@@ -5,14 +5,14 @@ import json
 import mimetypes
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Literal
 
 import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -24,6 +24,7 @@ from .engines import (
     all_engine_info,
     cosyvoice_runtime,
 )
+
 
 def _cosyvoice_installed() -> bool:
     return cosyvoice_runtime.installed()
@@ -38,7 +39,7 @@ def _engine_available(name: str) -> bool:
     except Exception:
         return False
 from .cuts import suno_take_needing_extraction
-from .jobs import JobQueue, enqueue_vocal_extraction
+from .jobs import JobConflict, JobQueue, ResourceBusy, enqueue_vocal_extraction
 from .llm import (
     LLMClient,
     LLMError,
@@ -64,10 +65,12 @@ from .models import (
     StageRoom,
     utcnow,
 )
+from .parser import parse_script
+from .script_format import canonicalize_bracket_script
 from .settings import preview_llm, resolve_llm, resolve_suno, write_llm, write_suno
 from .sfx import SfxLibrary
 from .stems import build_stems
-from .store import ProjectStore, slugify
+from .store import ProjectDeleted, ProjectStore, RevisionConflict, slugify
 from .suno import SunoBridge, SunoError
 from .suno_lyrics import (
     format_suno_lyrics,
@@ -382,6 +385,52 @@ def create_app(
     app.state.store = store
     app.state.llm = llm
     app.state.sfx = sfx
+
+    @app.exception_handler(RevisionConflict)
+    async def revision_conflict_handler(
+        _request: Request, exc: RevisionConflict
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": {
+                    "code": "revision_conflict",
+                    "message": str(exc),
+                    "expected_revision": exc.expected_revision,
+                    "current_revision": exc.current_revision,
+                }
+            },
+        )
+
+    @app.exception_handler(ProjectDeleted)
+    async def project_deleted_handler(
+        _request: Request, exc: ProjectDeleted
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": {
+                    "code": "project_deleted",
+                    "message": f"project {exc.args[0]!r} was deleted",
+                }
+            },
+        )
+
+    @app.exception_handler(JobConflict)
+    async def job_conflict_handler(
+        _request: Request, exc: JobConflict
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": {
+                    "code": "active_job_conflict",
+                    "message": str(exc),
+                    "existing_job_id": exc.existing_id,
+                }
+            },
+        )
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -509,6 +558,50 @@ def create_app(
             raise HTTPException(status_code=404, detail="project not found")
         return project
 
+    media_job_types = {
+        "stem.render",
+        "stem.render.fake",
+        "stem.render.breeze",
+        "stem.realign",
+        "stem.extract",
+        "stem.import_suno",
+    }
+
+    def active_media_job_ids(project_id: str) -> list[str]:
+        return [
+            job.id
+            for job in queue.active_project_jobs(project_id)
+            if job.type in media_job_types
+        ]
+
+    def _llm_is_local() -> bool:
+        return getattr(llm, "provider", "local") == "local"
+
+    def _acquire_local_llm_lease() -> str | None:
+        if not _llm_is_local():
+            return None
+        owner = f"api:llm:{uuid.uuid4().hex}"
+        try:
+            queue.acquire_gpu_lease(owner)
+        except ResourceBusy as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "GPU is busy with a queued or running render; wait for it "
+                    "to finish before using the local LLM"
+                ),
+            ) from exc
+        return owner
+
+    @contextmanager
+    def local_llm_gate():
+        owner = _acquire_local_llm_lease()
+        try:
+            yield
+        finally:
+            if owner is not None:
+                queue.release_gpu_lease(owner)
+
     @app.get("/api/projects")
     def list_projects() -> list[dict[str, Any]]:
         return [summary.model_dump(mode="json") for summary in store.list()]
@@ -556,6 +649,8 @@ def create_app(
             project.raw_script = body.raw_script
             changed_text = True
         if body.settings is not None:
+            if body.settings != project.settings:
+                project.mix_stale = True
             project.settings = body.settings
         effective_language = body.language or project.language
         if body.default_engine is not None:
@@ -578,6 +673,7 @@ def create_app(
             ):
                 project.default_engine = None
         if changed_text:
+            project.mix_stale = True
             project = store.reparse(project, method="deterministic")
         else:
             project = store.save(project)
@@ -586,6 +682,11 @@ def create_app(
     @app.delete("/api/projects/{project_id}", status_code=204)
     def delete_project(project_id: str) -> None:
         project_or_404(project_id)
+        if queue.has_active_jobs(project_id):
+            raise HTTPException(
+                status_code=409,
+                detail="project has queued or running jobs; wait for them to finish",
+            )
         store.delete(project_id)
 
     @app.post("/api/projects/{project_id}/parse")
@@ -594,18 +695,15 @@ def create_app(
         if body.method not in {"deterministic", "llm"}:
             raise HTTPException(status_code=400, detail="method must be deterministic or llm")
         if body.method == "llm":
-            if any(
-                job.type in {"stem.render", "reference.design"}
-                for job in queue.list_jobs("running", 50)
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="GPU is rendering; wait for the stem to finish before LLM parse",
-                )
+            # Bracket scripts are normalized without a model, so they can be
+            # parsed while a render holds the GPU.
+            canonical = canonicalize_bracket_script(project.raw_script)
+            gate = nullcontext() if canonical is not None else local_llm_gate()
             try:
-                result = llm_parse_script(
-                    project.raw_script, project.language, client=llm
-                )
+                with gate:
+                    result = llm_parse_script(
+                        project.raw_script, project.language, client=llm
+                    )
                 result.script.title = project.title
                 project = store.reparse(
                     project,
@@ -635,33 +733,39 @@ def create_app(
         project = project_or_404(project_id)
         if body.method != "llm":
             raise HTTPException(status_code=400, detail="method must be llm for streaming")
-        if any(
-            job.type in {"stem.render", "reference.design"}
-            for job in queue.list_jobs("running", 50)
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="GPU is rendering; wait for the stem to finish before LLM parse",
-            )
+        canonical = canonicalize_bracket_script(project.raw_script)
+        lease_owner = (
+            _acquire_local_llm_lease() if canonical is None else None
+        )
 
-        def generate():
+        def _generate_body():
             client = app.state.llm
-            collected = ""
-            try:
-                for chunk in client.chat_stream(
-                    normalize_messages(project.raw_script, project.language),
-                    temperature=0.2,
-                    keep_alive=LLM_KEEP_ALIVE if False else 0,
-                    model=None,
-                ):
-                    collected += chunk
+            collected = canonical or ""
+            if canonical is None:
+                try:
+                    for chunk in client.chat_stream(
+                        normalize_messages(project.raw_script, project.language),
+                        temperature=0.2,
+                        keep_alive=0,
+                        model=None,
+                    ):
+                        collected += chunk
+                        yield f"event: token\ndata: {json.dumps(chunk)}\n\n"
+                except Exception as exc:
+                    yield f"event: error\ndata: {json.dumps(str(exc))}\n\n"
+                    return
+            else:
+                # Bracket scripts need no model call; stream the exact text so
+                # the UI's live preview still shows what is being parsed.
+                for start in range(0, len(canonical), 400):
+                    chunk = canonical[start : start + 400]
                     yield f"event: token\ndata: {json.dumps(chunk)}\n\n"
-            except Exception as exc:
-                yield f"event: error\ndata: {json.dumps(str(exc))}\n\n"
-                return
             try:
                 result = parse_normalized(
-                    collected, project.raw_script, project.language
+                    collected,
+                    project.raw_script,
+                    project.language,
+                    check_recall=canonical is not None,
                 )
                 result.script.title = project.title
                 updated = store.reparse(
@@ -673,25 +777,64 @@ def create_app(
                 updated = store.save(updated)
                 yield f"event: result\ndata: {json.dumps(updated.model_dump(mode='json'))}\n\n"
             except (LLMParseError, LLMError) as exc:
-                fallback = store.reparse(project, method="deterministic")
+                if canonical is not None:
+                    parsed = parse_script(canonical, project.language)
+                    parsed.script.title = project.title
+                    parsed.report.method = "llm"
+                    fallback = store.reparse(
+                        project,
+                        method="llm",
+                        script=parsed.script,
+                        report=parsed.report,
+                    )
+                    message = f"LLM parse failed; bracket normalization kept: {exc}"
+                else:
+                    fallback = store.reparse(project, method="deterministic")
+                    message = f"LLM parse failed; deterministic parse kept: {exc}"
                 if fallback.report is not None:
                     fallback.report.warnings.append(
-                        ParseWarning(
-                            source_line=0,
-                            message=f"LLM parse failed; deterministic parse kept: {exc}",
-                        )
+                        ParseWarning(source_line=0, message=message)
                     )
                     fallback = store.save(fallback)
                 yield f"event: result\ndata: {json.dumps(fallback.model_dump(mode='json'))}\n\n"
             except Exception as exc:
                 yield f"event: error\ndata: {json.dumps(str(exc))}\n\n"
 
+        def generate():
+            try:
+                yield from _generate_body()
+            finally:
+                if lease_owner is not None:
+                    queue.release_gpu_lease(lease_owner)
+
         return StreamingResponse(generate(), media_type="text/event-stream")
 
     @app.post("/api/projects/{project_id}/stems")
     def build_project_stems(project_id: str) -> dict[str, Any]:
         project = project_or_404(project_id)
-        project.stems = build_stems(project)
+        old_stems = {stem.id: stem for stem in project.stems}
+        old_snapshot = [stem.model_dump(mode="json") for stem in project.stems]
+        new_stems = build_stems(project)
+        for stem in new_stems:
+            old = old_stems.get(stem.id)
+            # A changed source invalidates cuts measured on the old audio.
+            if (
+                old is None
+                or old.text != stem.text
+                or old.line_ids != stem.line_ids
+                or old.speaker != stem.speaker
+                or old.scene != stem.scene
+            ):
+                project.alignments.pop(stem.id, None)
+        current_ids = {stem.id for stem in new_stems}
+        project.alignments = {
+            stem_id: alignment
+            for stem_id, alignment in project.alignments.items()
+            if stem_id in current_ids
+        }
+        project.stems = new_stems
+        if [stem.model_dump(mode="json") for stem in new_stems] != old_snapshot:
+            project.mix_stale = True
         project = store.save(project)
         return project.model_dump(mode="json")
 
@@ -727,18 +870,11 @@ def create_app(
             stem.suno_lyrics = format_suno_lyrics(lines, character, heading)
             project = store.save(project)
             return project.model_dump(mode="json")
-        if any(
-            job.type in {"stem.render", "reference.design"}
-            for job in queue.list_jobs("running", 50)
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="GPU is rendering; wait for the stem to finish before LLM lyrics",
-            )
         try:
-            stem.suno_lyrics = llm_format_suno_lyrics(
-                lines, character=character, scene_heading=heading, client=llm
-            )
+            with local_llm_gate():
+                stem.suno_lyrics = llm_format_suno_lyrics(
+                    lines, character=character, scene_heading=heading, client=llm
+                )
         except (LLMParseError, LLMError) as exc:
             raise HTTPException(status_code=502, detail=f"Suno lyrics LLM failed: {exc}")
         project = store.save(project)
@@ -779,26 +915,17 @@ def create_app(
         if body.method == "deterministic":
             suggestion = suggest_suno_style_deterministic(lines, character, heading)
         else:
-            if any(
-                job.type in {"stem.render", "reference.design"}
-                for job in queue.list_jobs("running", 50)
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="GPU is rendering; wait for the stem to finish before LLM style",
-                )
             try:
-                suggestion = llm_suggest_suno_style(
-                    lines, character=character, scene_heading=heading, client=llm
-                )
+                with local_llm_gate():
+                    suggestion = llm_suggest_suno_style(
+                        lines, character=character, scene_heading=heading, client=llm
+                    )
             except (LLMParseError, LLMError) as exc:
                 raise HTTPException(status_code=502, detail=f"Suno style LLM failed: {exc}")
-        if not stem.suno_title or body.overwrite:
-            if "title" in only:
-                stem.suno_title = suggestion["title"] or stem.suno_title
-        if not stem.suno_tags or body.overwrite:
-            if "tags" in only:
-                stem.suno_tags = suggestion["tags"] or stem.suno_tags
+        if (not stem.suno_title or body.overwrite) and "title" in only:
+            stem.suno_title = suggestion["title"] or stem.suno_title
+        if (not stem.suno_tags or body.overwrite) and "tags" in only:
+            stem.suno_tags = suggestion["tags"] or stem.suno_tags
         project = store.save(project)
         return project.model_dump(mode="json")
 
@@ -808,18 +935,10 @@ def create_app(
         stem_id: str | None = None,
         speaker: str | None = None,
     ):
-        for status in ("queued", "running"):
-            for existing in queue.list_jobs(status, 200):
-                if existing.type != job_type:
-                    continue
-                if existing.payload.get("project_id") != project_id:
-                    continue
-                if stem_id is not None and existing.payload.get("stem_id") != stem_id:
-                    continue
-                if speaker is not None and existing.payload.get("speaker") != speaker:
-                    continue
-                return existing
-        return None
+        jobs = queue.active_project_jobs(
+            project_id, job_type, stem_id=stem_id, speaker=speaker
+        )
+        return jobs[0] if jobs else None
 
     def _upload_voice_sample(
         project_id: str,
@@ -898,9 +1017,7 @@ def create_app(
             destination = directory / f"{base_name}.wav"
         else:
             destination = directory / f"{base_name}{suffix}"
-        if temp != destination:
-            temp.replace(destination)
-        elif not destination.exists():
+        if temp != destination or not destination.exists():
             temp.replace(destination)
 
         relative = str(destination.relative_to(store.project_dir(project.id)))
@@ -1059,9 +1176,6 @@ def create_app(
         clip_id = str(body.get("clip_id") or "").strip()
         if not clip_id:
             raise HTTPException(status_code=400, detail="clip_id is required")
-        existing = active_job(project_id, "stem.import_suno", stem_id)
-        if existing is not None:
-            return existing.model_dump(mode="json")
         job = queue.enqueue(
             "stem.import_suno",
             {
@@ -1092,8 +1206,6 @@ def create_app(
         from .cuts import safe_filename, validate_cut
         from .models import AlignedLine, AlignmentResult
 
-        from .cuts import segment_filename
-
         # Ownership validation before touching any audio. Multiple cuts per
         # line (segments) are allowed; segment ids must be distinct.
         seen_ids: set[str] = set()
@@ -1103,15 +1215,21 @@ def create_app(
                     status_code=400,
                     detail=f"line {cut.line_id} does not belong to stem {stem_id}",
                 )
+            seg_key = (cut.id or "").strip()
+            if seg_key:
+                if seg_key in seen_ids:
+                    raise HTTPException(
+                        status_code=400, detail=f"duplicate segment {seg_key}"
+                    )
+                seen_ids.add(seg_key)
 
         alignment = project.alignments.get(stem_id)
         if alignment is None:
             alignment = AlignmentResult(stem_id=stem_id, lines=[], aligner="manual")
-        by_id = {line.line_id: line for line in alignment.lines}
 
         take_audio: dict[str, tuple[Any, int, float]] = {}
 
-        def _take_for(cut: CutUpdate):
+        def _take_for(cut: CutUpdate, takes_by_id=takes_by_id, selected=selected):
             take = takes_by_id.get(cut.take_id) if cut.take_id else selected
             if take is None:
                 raise HTTPException(
@@ -1120,7 +1238,7 @@ def create_app(
                 )
             return take
 
-        def _audio_for(take):
+        def _audio_for(take, take_audio=take_audio):
             cached = take_audio.get(take.id)
             if cached is not None:
                 return cached
@@ -1267,7 +1385,9 @@ def create_app(
                     seen_ids.add(seg_key)
             take_audio: dict[str, tuple[Any, int, float]] = {}
 
-            def _take_for(cut: CutUpdate):
+            def _take_for(
+                cut: CutUpdate, takes_by_id=takes_by_id, selected=selected
+            ):
                 take = takes_by_id.get(cut.take_id) if cut.take_id else selected
                 if take is None:
                     raise HTTPException(
@@ -1276,7 +1396,7 @@ def create_app(
                     )
                 return take
 
-            def _audio_for(take):
+            def _audio_for(take, take_audio=take_audio):
                 cached = take_audio.get(take.id)
                 if cached is not None:
                     return cached
@@ -1411,9 +1531,6 @@ def create_app(
                     "in the Voices step"
                 ),
             )
-        existing = active_job(project_id, "reference.design", speaker=speaker)
-        if existing is not None:
-            return existing.model_dump(mode="json")
         job = queue.enqueue(
             "reference.design",
             {
@@ -1633,9 +1750,6 @@ def create_app(
                     else f"design a reference voice for {stem.speaker} first"
                 )
                 raise HTTPException(status_code=409, detail=remedy)
-        existing = active_job(project_id, "stem.render", stem_id)
-        if existing is not None:
-            return existing.model_dump(mode="json")
         job = queue.enqueue(
             "stem.render",
             {
@@ -1740,6 +1854,7 @@ def create_app(
                 project.alignments.pop(stem_id, None)
             else:
                 project.alignments[stem_id] = alignment
+        project.mix_stale = True
         project = store.save(project)
         return project.model_dump(mode="json")
 
@@ -1752,7 +1867,14 @@ def create_app(
         if not any(take.id == body.take_id for take in stem.takes):
             raise HTTPException(status_code=404, detail="take not found")
         previous = next((take for take in stem.takes if take.selected), None)
+        chosen = next((take for take in stem.takes if take.id == body.take_id), None)
         alignment = project.alignments.get(stem_id)
+        # A Suno voice switch means new audio: re-cut it against the main
+        # script instead of keeping the previous take's cut windows.
+        recut = bool(
+            chosen
+            and (project.default_engine == "suno" or chosen.engine == "suno")
+        )
         if previous is not None and alignment is not None:
             from .cuts import freeze_legacy_cuts
 
@@ -1760,19 +1882,20 @@ def create_app(
         for take in stem.takes:
             take.selected = take.id == body.take_id
 
-        # Don't re-align when switching takes: only align once per take and
-        # store it. Realign only when there is no alignment yet for this stem.
-        safe_realign = alignment is None or not alignment.lines
+        # Non-Suno projects keep a per-take cut sheet; Suno projects re-cut
+        # from the selected take every time the voice changes.
+        should_realign = recut or alignment is None or not alignment.lines
+        project.mix_stale = True
         project = store.save(project)
-        job = (
-            queue.enqueue(
-                "stem.realign",
-                {"project_id": project_id, "stem_id": stem_id},
-                priority=5,
-            )
-            if safe_realign
-            else None
-        )
+        job = active_job(project_id, "stem.realign", stem_id)
+        if job is None and should_realign:
+            payload: dict[str, Any] = {
+                "project_id": project_id,
+                "stem_id": stem_id,
+            }
+            if recut:
+                payload["force"] = True
+            job = queue.enqueue("stem.realign", payload, priority=5)
         return {
             "project": project.model_dump(mode="json"),
             "job": job.model_dump(mode="json") if job else None,
@@ -1813,6 +1936,24 @@ def create_app(
         except SunoError as exc:
             raise HTTPException(status_code=502, detail=str(exc))
 
+    @app.post("/api/suno/personas")
+    def create_suno_persona(body: dict[str, Any]) -> dict[str, Any]:
+        """Create a Suno voice from one of the user's existing song/track clips."""
+        name = str(body.get("name") or "").strip()
+        clip_id = str(body.get("clip_id") or "").strip()
+        if not name or not clip_id:
+            raise HTTPException(status_code=400, detail="name and clip_id are required")
+        try:
+            data = SunoBridge().create_persona(name, [clip_id])
+        except SunoError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        persona = data.get("persona") or {}
+        if not persona.get("id"):
+            raise HTTPException(
+                status_code=502, detail="Suno did not return a persona id"
+            )
+        return {"ok": True, "persona": persona}
+
     @app.get("/api/suno/library")
     def suno_library(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
         """Newest own Suno library clips for the import-from-Suno picker.
@@ -1822,6 +1963,24 @@ def create_app(
         """
         try:
             return SunoBridge().list_library(limit)
+        except SunoError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+
+    @app.get("/api/suno/library/search")
+    def suno_library_search(
+        q: str = Query(..., min_length=1),
+        limit: int = Query(default=100, ge=1, le=100),
+    ) -> dict[str, Any]:
+        """Search the user's whole Suno library by title.
+
+        Unlike ``/api/suno/library`` (newest feed page, max 100 clips) this
+        goes through Suno's own search, so the import picker can find tracks
+        from anywhere in the library.
+        """
+        if not q.strip():
+            raise HTTPException(status_code=422, detail="q must not be blank")
+        try:
+            return SunoBridge().search_library(q, limit)
         except SunoError as exc:
             raise HTTPException(status_code=502, detail=str(exc))
 
@@ -1846,8 +2005,7 @@ def create_app(
         else:
             def generate():
                 try:
-                    for chunk in response.iter_bytes(65536):
-                        yield chunk
+                    yield from response.iter_bytes(65536)
                 finally:
                     upstream.__exit__(None, None, None)
 
@@ -1862,9 +2020,6 @@ def create_app(
         project = project_or_404(project_id)
         if not body.prompt.strip() and not (body.lyrics or "").strip():
             raise HTTPException(status_code=400, detail="prompt or lyrics is required")
-        existing = active_job(project_id, "suno.generate")
-        if existing is not None:
-            return existing.model_dump(mode="json")
         job = queue.enqueue(
             "suno.generate",
             {
@@ -1884,13 +2039,26 @@ def create_app(
     @app.post("/api/projects/{project_id}/mix", status_code=202)
     def render_mix(project_id: str) -> dict[str, Any]:
         project = project_or_404(project_id)
-        existing = active_job(project_id, "mix.render")
-        if existing is not None:
-            return existing.model_dump(mode="json")
         job = queue.enqueue(
             "mix.render",
             {"project_id": project.id},
             priority=20,
+            depends_on=active_media_job_ids(project.id),
+        )
+        return job.model_dump(mode="json")
+
+    @app.post("/api/projects/{project_id}/export/ardour", status_code=202)
+    def export_ardour_session(project_id: str) -> dict[str, Any]:
+        project = project_or_404(project_id)
+        dependencies = active_media_job_ids(project.id) + [
+            job.id
+            for job in queue.active_project_jobs(project.id, "mix.render")
+        ]
+        job = queue.enqueue(
+            "export.ardour",
+            {"project_id": project.id},
+            priority=20,
+            depends_on=dependencies,
         )
         return job.model_dump(mode="json")
 
@@ -1966,13 +2134,11 @@ def create_app(
         project = project_or_404(project_id)
         if not spatial.available():
             raise HTTPException(status_code=409, detail="spatial renderer is not installed")
-        existing = active_job(project_id, "mix.preview_scene")
-        if existing is not None:
-            return existing.model_dump(mode="json")
         job = queue.enqueue(
             "mix.preview_scene",
             {"project_id": project.id, "scene": body.scene},
             priority=18,
+            depends_on=active_media_job_ids(project.id),
         )
         return job.model_dump(mode="json")
 
@@ -1995,8 +2161,7 @@ def create_app(
         project_or_404(project_id)
         return [
             job.model_dump(mode="json")
-            for job in queue.list_jobs(None, limit)
-            if job.payload.get("project_id") == project_id
+            for job in queue.list_project_jobs(project_id, limit=limit)
         ]
 
     @app.put("/api/projects/{project_id}/script")
@@ -2004,6 +2169,7 @@ def create_app(
         project = project_or_404(project_id)
         if body.script.title:
             project.title = body.script.title
+        project.mix_stale = True
         project = store.reparse(
             project,
             method=body.report.method if body.report else "deterministic",
@@ -2110,9 +2276,12 @@ def create_app(
             line_ids = {line.id for line in project.script.iter_lines()}
             if updates["anchor_line_id"] not in line_ids:
                 raise HTTPException(status_code=400, detail="anchor line not found")
-        if "sfx_id" in updates and updates["sfx_id"] != cue.sfx_id:
-            if sfx.get(updates["sfx_id"]) is None:
-                raise HTTPException(status_code=404, detail="sfx not found")
+        if (
+            "sfx_id" in updates
+            and updates["sfx_id"] != cue.sfx_id
+            and sfx.get(updates["sfx_id"]) is None
+        ):
+            raise HTTPException(status_code=404, detail="sfx not found")
         try:
             updated = Cue(**{**cue.model_dump(), **updates})
         except Exception as exc:

@@ -7,6 +7,7 @@ Working knowledge for Drama Llama, the local script-to-audio-drama app.
 - [[entities/drama-llama-app]] — product surface, routes, storage, rename notes.
 - [[entities/drama-llama-mascot]] — llogo.png avatar assets, palette, rename boundaries.
 - [[concepts/script-to-stem-pipeline]] — paste → parse → stem → align.
+- [[concepts/ardour-export]] — the Cut board as an editable Ardour 9 session; format facts and traps.
 - [[concepts/cut-board-multitrack]] — shared Cut timeline, script-order clips, WebAudio transport.
 - [[concepts/cut-region-effects]] — per-region fade/speed/pitch/reverb/dereverb DSP and inspector.
 - [[concepts/cut-cues-lanes]] — Music/SFX cue lanes, anchored vs timeline placement, inspector, save-all, unchanged-SFX rule.
@@ -24,6 +25,9 @@ Working knowledge for Drama Llama, the local script-to-audio-drama app.
 - [[concepts/spatial-stage-rendering]] — SAF room acoustics in the mix: why ISC not GPLv3, the decode-once timeline, the 0.68 s tail limit, benchmarks.
 - [[concepts/spatial-coordinate-convention]] — stage vs SAF vs ims axes, the `90 - facing` rotation, the y-flip trap, ACN/N3D vs AmbiX.
 - [[concepts/project-json-concurrency]] — long jobs vs one JSON file: lost updates, two-process SFX index, lease recovery.
+- [[concepts/bracket-script-normalization]] — exact parse for `[Voice: …]` / `=== SCENE CHANGE ===` scripts; Suno tags are always `[...]`.
+- [[concepts/stable-script-identity]] — content-matched scene/line ID preservation across reparses; fresh IDs never reuse removed ones.
+- [[concepts/project-backup-restore]] — portable ZIP backup/restore, path/symlink validation, atomic replace under the project lock.
 
 ## Engines and music
 

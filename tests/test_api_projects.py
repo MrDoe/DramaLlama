@@ -173,6 +173,64 @@ def test_select_take_queues_realign(tmp_path):
     assert selected[0]["id"] == "take-b"
 
 
+def test_suno_voice_switch_forces_realign(tmp_path):
+    app, client = make_client(tmp_path)
+    project = client.post(
+        "/api/projects",
+        json={
+            "title": "Suno switch",
+            "language": "en",
+            "script_text": SCRIPT,
+            "default_engine": "suno",
+        },
+    ).json()
+    project = client.post(f"/api/projects/{project['id']}/stems").json()
+    stored = app.state.store.get(project["id"])
+    stem = stored.stems[0]
+    stored.alignments[stem.id] = AlignmentResult(
+        stem_id=stem.id,
+        aligner="manual",
+        lines=[
+            AlignedLine(
+                id="s1-01",
+                line_id=stem.line_ids[0],
+                take_id="take-a",
+                start_s=0.0,
+                end_s=0.4,
+                position_s=0.0,
+            )
+        ],
+    )
+    stem.takes = [
+        Take(
+            id="take-a",
+            file="audio/takes/a.wav",
+            engine="suno",
+            duration_s=1.0,
+            sample_rate=24000,
+            seed=1,
+            selected=True,
+        ),
+        Take(
+            id="take-b",
+            file="audio/takes/b.wav",
+            engine="suno",
+            duration_s=1.0,
+            sample_rate=24000,
+            seed=2,
+        ),
+    ]
+    app.state.store.save(stored)
+
+    response = client.patch(
+        f"/api/projects/{project['id']}/stems/{stem.id}/take",
+        json={"take_id": "take-b"},
+    )
+    assert response.status_code == 200
+    job = app.state.queue.get(response.json()["job"]["id"])
+    assert job.payload["force"] is True
+
+
 def _cut_project(tmp_path):
     app, client = make_client(tmp_path)
     project = client.post(
@@ -216,7 +274,7 @@ def _cut_project(tmp_path):
 
 
 def test_alignment_slices_each_cut_from_its_take(tmp_path):
-    app, client, project, stem, directory = _cut_project(tmp_path)
+    _app, client, project, stem, directory = _cut_project(tmp_path)
     line_a, line_b = stem.line_ids
     url = f"/api/projects/{project['id']}/stems/{stem.id}/alignment"
 
@@ -283,7 +341,7 @@ def test_alignment_slices_each_cut_from_its_take(tmp_path):
 
 
 def test_alignment_accepts_legacy_cut_without_take(tmp_path):
-    app, client, project, stem, directory = _cut_project(tmp_path)
+    _app, client, project, stem, directory = _cut_project(tmp_path)
     line_a = stem.line_ids[0]
     response = client.patch(
         f"/api/projects/{project['id']}/stems/{stem.id}/alignment",
@@ -408,6 +466,159 @@ def test_update_script_endpoint(tmp_path):
     assert len(response.json()["script"]["scenes"][0]["lines"]) == 3
 
 
+def test_settings_and_script_changes_mark_mix_stale(tmp_path):
+    _, client = make_client(tmp_path)
+    project = client.post(
+        "/api/projects",
+        json={"title": "Stale Test", "language": "en", "script_text": SCRIPT},
+    ).json()
+    assert project["mix_stale"] is False
+
+    settings = dict(project["settings"])
+    settings["pause_ms"] = 700
+    updated = client.put(
+        f"/api/projects/{project['id']}", json={"settings": settings}
+    )
+    assert updated.status_code == 200
+    assert updated.json()["mix_stale"] is True
+
+    second = client.post(
+        "/api/projects",
+        json={"title": "Stale Script", "language": "en", "script_text": SCRIPT},
+    ).json()
+    assert second["mix_stale"] is False
+    script_updated = client.put(
+        f"/api/projects/{second['id']}",
+        json={"raw_script": SCRIPT + "\nMARA: Pack."},
+    )
+    assert script_updated.status_code == 200
+    assert script_updated.json()["mix_stale"] is True
+
+
+def test_delete_project_rejects_active_jobs(tmp_path):
+    app, client = make_client(tmp_path)
+    project = client.post(
+        "/api/projects",
+        json={"title": "Delete Guard", "language": "en", "script_text": SCRIPT},
+    ).json()
+    job = app.state.queue.enqueue("demo.echo", {"project_id": project["id"]})
+    blocked = client.delete(f"/api/projects/{project['id']}")
+    assert blocked.status_code == 409
+    cancelled = client.post(f"/api/jobs/{job.id}/cancel")
+    assert cancelled.status_code == 200
+    assert client.delete(f"/api/projects/{project['id']}").status_code == 204
+
+
+def test_project_jobs_filters_by_project_before_limit(tmp_path):
+    app, client = make_client(tmp_path)
+    first = client.post(
+        "/api/projects",
+        json={"title": "Jobs One", "language": "en", "script_text": SCRIPT},
+    ).json()
+    second = client.post(
+        "/api/projects",
+        json={"title": "Jobs Two", "language": "en", "script_text": SCRIPT},
+    ).json()
+    wanted = app.state.queue.enqueue("demo.echo", {"project_id": first["id"]})
+    for _ in range(5):
+        app.state.queue.enqueue("demo.echo", {"project_id": second["id"]})
+    response = client.get(f"/api/projects/{first['id']}/jobs", params={"limit": 1})
+    assert response.status_code == 200
+    assert [job["id"] for job in response.json()] == [wanted.id]
+
+
+def test_active_render_deduplicates_and_conflicts_on_different_inputs(tmp_path):
+    _, client = make_client(tmp_path)
+    project = client.post(
+        "/api/projects",
+        json={
+            "title": "Render Conflict",
+            "language": "en",
+            "default_engine": "fake",
+            "script_text": SCRIPT,
+        },
+    ).json()
+    built = client.post(f"/api/projects/{project['id']}/stems").json()
+    stem = built["stems"][0]
+    url = f"/api/projects/{project['id']}/stems/{stem['id']}/render"
+    first = client.post(url, json={"candidates": 1, "seed": 1})
+    assert first.status_code == 202
+    duplicate = client.post(url, json={"candidates": 1, "seed": 1})
+    assert duplicate.status_code == 202
+    assert duplicate.json()["id"] == first.json()["id"]
+    conflict = client.post(url, json={"candidates": 1, "seed": 2})
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["code"] == "active_job_conflict"
+
+
+def test_mix_job_depends_on_active_render(tmp_path):
+    app, client = make_client(tmp_path)
+    project = client.post(
+        "/api/projects",
+        json={
+            "title": "Mix Dependency",
+            "language": "en",
+            "default_engine": "fake",
+            "script_text": SCRIPT,
+        },
+    ).json()
+    render = app.state.queue.enqueue(
+        "stem.render", {"project_id": project["id"], "stem_id": "s1-mara", "seed": 1}
+    )
+    mix = client.post(f"/api/projects/{project['id']}/mix")
+    assert mix.status_code == 202
+    assert mix.json()["depends_on"] == [render.id]
+
+
+def test_local_llm_rejects_queued_gpu_work(tmp_path):
+    app, client = make_client(tmp_path)
+    project = client.post(
+        "/api/projects",
+        json={"title": "GPU Gate", "language": "en", "script_text": SCRIPT},
+    ).json()
+    queued = app.state.queue.enqueue(
+        "stem.render", {"project_id": project["id"], "stem_id": "s1-mara", "seed": 1}
+    )
+    response = client.post(
+        f"/api/projects/{project['id']}/parse", json={"method": "llm"}
+    )
+    assert response.status_code == 409
+    streamed = client.post(
+        f"/api/projects/{project['id']}/parse/stream", json={"method": "llm"}
+    )
+    assert streamed.status_code == 409
+    assert app.state.queue.get(queued.id).status == "queued"
+
+
+def test_build_stems_drops_alignment_for_changed_source(tmp_path):
+    from drama_studio.models import AlignmentResult
+    from drama_studio.stems import build_stems
+
+    app, client = make_client(tmp_path)
+    project = client.post(
+        "/api/projects",
+        json={"title": "Stem Cleanup", "language": "en", "script_text": CUT_SCRIPT},
+    ).json()
+    built = client.post(f"/api/projects/{project['id']}/stems").json()
+    stem = built["stems"][0]
+    stored = app.state.store.get(project["id"])
+    stored.alignments[stem["id"]] = AlignmentResult(
+        stem_id=stem["id"], lines=[], aligner="manual"
+    )
+    app.state.store.save(stored)
+
+    edited = client.put(
+        f"/api/projects/{project['id']}",
+        json={"raw_script": "# CUT TEST\n\n## SCENE 1\n\nMARA: You are very late.\nMARA: Pack.\n"},
+    )
+    assert edited.status_code == 200
+    rebuilt = client.post(f"/api/projects/{project['id']}/stems")
+    assert rebuilt.status_code == 200
+    assert stem["id"] not in rebuilt.json()["alignments"]
+    assert rebuilt.json()["mix_stale"] is True
+    assert len(build_stems(app.state.store.get(project["id"]))) >= 1
+
+
 def test_suno_project_does_not_require_breeze_reference(tmp_path):
     _, client = make_client(tmp_path)
     project = client.post(
@@ -484,7 +695,7 @@ def _sample_wav_bytes(tmp_path, seconds=8.0):
 def test_reference_generate_queues_job(tmp_path, monkeypatch):
     import drama_studio.refvoice as refvoice_module
 
-    app, client = make_client(tmp_path)
+    _app, client = make_client(tmp_path)
     project = client.post(
         "/api/projects",
         json={"title": "API Test", "language": "en", "script_text": SCRIPT},
@@ -596,7 +807,7 @@ def test_reference_generate_rejects_over_two_minutes(tmp_path, monkeypatch):
 
 
 def test_reference_generate_rejects_native_clone_engine(tmp_path, monkeypatch):
-    app, client = make_client(tmp_path)
+    _app, client = make_client(tmp_path)
     project = client.post(
         "/api/projects",
         json={
@@ -690,3 +901,20 @@ def test_reference_patch_updates_default_transcript(tmp_path):
     assert response.status_code == 200, response.text
     character = response.json()["project"]["script"]["characters"]["MARA"]
     assert character["ref_text"] == "corrected default text"
+
+
+def test_ardour_export_queues_one_job(tmp_path):
+    _app, client = make_client(tmp_path)
+    project = client.post(
+        "/api/projects",
+        json={"title": "Export", "language": "en", "script_text": SCRIPT},
+    ).json()
+
+    first = client.post(f"/api/projects/{project['id']}/export/ardour")
+    again = client.post(f"/api/projects/{project['id']}/export/ardour")
+
+    assert first.status_code == 202
+    assert first.json()["type"] == "export.ardour"
+    assert first.json()["payload"] == {"project_id": project["id"]}
+    assert again.json()["id"] == first.json()["id"]
+    assert client.post("/api/projects/nope/export/ardour").status_code == 404

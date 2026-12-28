@@ -78,6 +78,29 @@ class SunoBridge:
             raise SunoError(data.get("error") or "Suno bridge returned no persona")
         return data
 
+    def create_persona(
+        self, name: str, clip_ids: list[str], description: str = ""
+    ) -> dict[str, Any]:
+        """Create a Suno voice persona from an existing song/track clip."""
+        try:
+            response = httpx.post(
+                f"{self.base_url}/personas",
+                json={
+                    "name": name,
+                    "clip_ids": clip_ids,
+                    "description": description,
+                },
+                timeout=180,
+            )
+        except Exception as exc:
+            raise SunoError(f"Could not create Suno voice: {exc}") from exc
+        data = response.json() if response.content else {}
+        if response.status_code >= 400 or not data.get("ok"):
+            raise SunoError(
+                data.get("error") or f"Suno bridge HTTP {response.status_code}"
+            )
+        return data
+
     # The Suno API refuses `list_library` above 100 clips; the bridge used to
     # forward 500 and answered 502, so the picker never opened at all.
     LIBRARY_MAX = 100
@@ -96,6 +119,33 @@ class SunoBridge:
             raise SunoError(f"Could not list Suno library: {exc}") from exc
         if not data.get("ok"):
             raise SunoError(data.get("error") or "Suno bridge returned no clips")
+        return data
+
+    # Suno's search answers with one page of matches; the picker shows the
+    # best hits, so a single page is enough.
+    SEARCH_MAX = 100
+
+    def search_library(self, query: str, limit: int = SEARCH_MAX) -> dict[str, Any]:
+        """Search the whole own Suno library by title (import picker).
+
+        ``list_library`` only walks the feed newest-first (max 100 clips);
+        this goes through Suno's own search so older tracks can be found.
+        """
+        query = query.strip()
+        if not query:
+            raise SunoError("search query is required")
+        try:
+            response = httpx.get(
+                f"{self.base_url}/search",
+                params={"q": query, "limit": max(1, min(self.SEARCH_MAX, limit))},
+                timeout=60,
+            )
+            response.raise_for_status()
+            data = response.json()
+        except Exception as exc:
+            raise SunoError(f"Could not search Suno library: {exc}") from exc
+        if not data.get("ok"):
+            raise SunoError(data.get("error") or "Suno bridge returned no matches")
         return data
 
     def request_captcha(self) -> dict[str, Any]:

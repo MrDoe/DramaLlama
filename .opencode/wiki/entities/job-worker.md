@@ -6,7 +6,9 @@ sourceRefs:
   - src/drama_studio/worker.py
   - src/drama_studio/api.py
   - src/drama_studio/cli.py
-lastReviewed: 2026-11-13
+  - tests/test_jobs.py
+  - tests/test_api_projects.py
+lastReviewed: 2026-12-17
 ---
 
 # Job worker
@@ -16,8 +18,45 @@ lastReviewed: 2026-11-13
 `JobQueue` is a SQLite table in WAL mode. Jobs move
 `queued → running → succeeded | failed | cancelled`. Claiming is a
 `BEGIN IMMEDIATE` transaction; priority is descending, then FIFO. Failed jobs
-retry until `max_attempts`, then stay failed. `recover_stale()` requeues
-running jobs whose heartbeat is older than the lease.
+retry until `max_attempts`, then stay failed. Each claim generates a unique
+`lease_token` (excluded from API serialization); heartbeat, progress, complete,
+fail, and running-cancel require that token, so a worker recovered after its
+lease was stolen can no longer touch the replacement execution.
+`recover_stale()` is transactional, re-checks the heartbeat, preserves
+`cancel_requested` by cancelling the stale job, and fails a stale job whose final
+attempt expired rather than requeuing it forever; otherwise it requeues with the
+lease cleared.
+
+Project job queries use SQL `json_extract(payload, '$.project_id')` so
+`GET /projects/{id}/jobs` filters before the per-project limit, and active-job
+lookups use `active_project_jobs()` without the old 200-row scan cap.
+
+## Deduplication, dependencies, GPU lease
+
+`enqueue()` derives a scope key (`type:project:stem|speaker|scene|project`)
+unless the caller supplies one, stores a request fingerprint, and has a partial
+unique index on active scopes. The same payload returns the existing job; the
+same scope with different inputs raises `JobConflict` (HTTP 409
+`active_job_conflict` with `existing_job_id`). This closes the check-then-enqueue
+race without capping dedupe at 200 rows.
+
+Jobs may carry `depends_on` job IDs. `claim()` skips blocked dependents, fails a
+dependent whose dependency failed/cancelled/missing, and still claims lower
+priority independent work. The mix route depends on active media jobs; Ardour
+export depends on active media + mix jobs; Stage preview depends on active media
+jobs. A dependent never overtakes the render it needs.
+
+`resource` is `gpu` for Breeze/Chatterbox/CosyVoice/Suno stem renders, reference
+design, and Demucs extraction (Suno-method extraction is CPU). A SQLite
+`resource_leases` row serializes GPU workers across processes and also gates
+API-side local-LLM calls (`local_llm_gate()`); queued/running GPU jobs also block
+an API lease, and an API lease blocks workers from claiming GPU jobs. API leases
+expire after 15 minutes so a crashed process cannot wedge the queue; leases are
+released on complete/fail/cancel/recovery.
+
+`Worker.stop(cancel_active=True)` requests cancellation of the running job;
+`cmd_serve` stops the worker, joins briefly, unloads resident engines and then
+terminates the Suno bridge on shutdown.
 
 Recovery runs **periodically** (`recovery_interval_s`, default 60 s), not once at
 worker startup. A job orphaned by a crash or restart is seconds old when the

@@ -5,6 +5,7 @@ import {
   CaretLeft,
   CaretRight,
   CornersOut,
+  Export,
   FloppyDisk,
   MusicNotes,
   Pause,
@@ -22,7 +23,7 @@ import {
 } from "../audio/cues";
 import { SyncEngine, type ScheduleSegment } from "../audio/syncEngine";
 import { computeTimeline, segIdOf, type Cut } from "../audio/timeline";
-import type { Cue, Project, SfxItem, Stem, Take } from "../types";
+import type { Cue, Job, Project, SfxItem, Stem, Take } from "../types";
 import { formatDuration, speakerColor, speakerStyle } from "../utils";
 
 interface Props {
@@ -32,6 +33,45 @@ interface Props {
   onSaveCues?: (cues: Cue[]) => void | Promise<void>;
   onDeleteCue?: (cue: Cue) => void | Promise<void>;
   onRefresh: () => void;
+  /** Scene shown by the Cut board; null means the whole play. */
+  scene?: number | null;
+  onSceneChange?: (scene: number | null) => void;
+  onExportArdour?: () => void;
+  /** The latest Ardour export of this project, for progress and result. */
+  exportJob?: Job;
+}
+
+/** Where the Ardour export went, and what it could not carry over. */
+function ArdourExportStatus({ job }: { job: Job }) {
+  if (job.status === "failed") {
+    return (
+      <div className="render-error" role="alert">
+        Ardour export failed: {job.error}
+      </div>
+    );
+  }
+  if (job.status !== "succeeded" || !job.result) return null;
+  const folder = String(job.result.display_path);
+  const file = String(job.result.session_file).split("/").pop();
+  const warnings = (job.result.warnings as string[] | undefined) ?? [];
+  return (
+    <section className="panel mt-export" role="status">
+      <p>
+        Ardour session written ({String(job.result.tracks)} tracks,{" "}
+        {String(job.result.regions)} clips). Open this file in Ardour:
+      </p>
+      <code>
+        {folder}/{file}
+      </code>
+      {warnings.length > 0 ? (
+        <ul>
+          {warnings.map((warning, index) => (
+            <li key={index}>{warning}</li>
+          ))}
+        </ul>
+      ) : null}
+    </section>
+  );
 }
 
 /** Minimum waveform height; grows to match the track card on the left. */
@@ -131,6 +171,10 @@ export function MultiTrackEditor({
   onSaveCues,
   onDeleteCue,
   onRefresh,
+  scene,
+  onSceneChange,
+  onExportArdour,
+  exportJob,
 }: Props) {
   const allLines = useMemo(
     () => project.script.scenes.flatMap((s) => s.lines),
@@ -369,10 +413,45 @@ export function MultiTrackEditor({
   const lineStarts = timeline.lineStarts;
   const total = timeline.total;
 
+  // Scene filter: a view-only lens over the same cut data. Editing still
+  // writes to the full sheet; only drawing/picking/playback are narrowed.
+  const inScene = useCallback(
+    (cut: Cut) => scene == null || lineById.get(cut.line_id)?.scene === scene,
+    [scene, lineById],
+  );
+  const sceneSpan = useMemo(() => {
+    if (scene == null) return null;
+    let start = Infinity;
+    let end = -Infinity;
+    for (const cuts of Object.values(pending)) {
+      for (const cut of cuts) {
+        if (!inScene(cut)) continue;
+        const slot = slots.get(segIdOf(cut));
+        if (!slot || slot.end <= slot.start) continue;
+        start = Math.min(start, slot.start);
+        end = Math.max(end, slot.end);
+      }
+    }
+    return Number.isFinite(start) && end > start ? { start, end } : null;
+  }, [scene, pending, slots, inScene]);
+
+  useEffect(() => {
+    if (scene == null || !sceneSpan) {
+      if (scene == null) setView(null);
+      return;
+    }
+    const pad = Math.max(0.2, (sceneSpan.end - sceneSpan.start) * 0.05);
+    setView({
+      start: Math.max(0, sceneSpan.start - pad),
+      end: Math.min(total, sceneSpan.end + pad),
+    });
+  }, [scene, sceneSpan, total]);
+
   const schedule = useMemo<ScheduleSegment[]>(() => {
     const segments: ScheduleSegment[] = [];
     for (const stem of project.stems) {
       for (const cut of pending[stem.id] ?? []) {
+        if (!inScene(cut)) continue;
         if (cut.enabled === false) continue; // disabled: dim + silent, slot kept
         const slot = slots.get(segIdOf(cut));
         if (!slot || slot.end <= slot.start) continue;
@@ -396,7 +475,7 @@ export function MultiTrackEditor({
       }
     }
     return segments;
-  }, [project, pending, slots, takeByIdFor]);
+  }, [project, pending, slots, takeByIdFor, inScene]);
 
   const cueDurations = useMemo(() => {
     const durations: Record<string, number> = {};
@@ -1053,6 +1132,7 @@ export function MultiTrackEditor({
       // Split clips (cutting a marked section out) draw as adjacent segments.
       const cuts = pending[stemId] ?? [];
       cuts.forEach((cut, idx) => {
+        if (!inScene(cut)) return;
         const slot = slots.get(segIdOf(cut));
         if (!slot || slot.end <= slot.start) return;
         if (slot.end < start || slot.start > end) return;
@@ -1189,6 +1269,7 @@ export function MultiTrackEditor({
       cueAudio,
       cueSpans,
       selectedCueId,
+      inScene,
     ],
   );
 
@@ -1235,6 +1316,7 @@ export function MultiTrackEditor({
       const cuts = pending[stemId] ?? [];
       const x = clientX - rect.left;
       for (let i = 0; i < cuts.length; i++) {
+        if (!inScene(cuts[i])) continue;
         const slot = slots.get(segIdOf(cuts[i]));
         if (!slot || slot.end <= slot.start) continue;
         const xs = toX(slot.start);
@@ -1244,20 +1326,21 @@ export function MultiTrackEditor({
       }
       return null;
     },
-    [pending, slots, total],
+    [pending, slots, total, inScene],
   );
 
   const findRegion = useCallback(
     (stemId: string, globalT: number) => {
       const cuts = pending[stemId] ?? [];
       for (let i = 0; i < cuts.length; i++) {
+        if (!inScene(cuts[i])) continue;
         const slot = slots.get(segIdOf(cuts[i]));
         if (!slot || slot.end <= slot.start) continue;
         if (globalT >= slot.start && globalT <= slot.end) return i;
       }
       return null;
     },
-    [pending, slots],
+    [pending, slots, inScene],
   );
 
   const commitCuts = useCallback(
@@ -2441,6 +2524,10 @@ export function MultiTrackEditor({
     tracks.filter((t) => dirty[t.stem.id] && !invalidByStem[t.stem.id]).length +
     dirtyCueIds.length;
 
+  // Includes edits that cannot be saved yet: the export reads the saved cuts.
+  const hasUnsavedEdits = dirtyCueIds.length > 0 || Object.values(dirty).some(Boolean);
+  const exporting = exportJob?.status === "queued" || exportJob?.status === "running";
+
   const saveAll = useCallback(async () => {
     if (savingAll || savingCues) return;
     setSavingAll(true);
@@ -2583,11 +2670,16 @@ export function MultiTrackEditor({
       return;
     }
     setConfirmDeleteCueId(null);
-    if (onDeleteCue) {
-      await onDeleteCue(cue);
-    } else {
-      await api.deleteCue(project.id, cue.id);
-      await onRefresh();
+    try {
+      if (onDeleteCue) {
+        await onDeleteCue(cue);
+      } else {
+        await api.deleteCue(project.id, cue.id);
+        await onRefresh();
+      }
+    } catch {
+      // Keep the cue and its dirty state; the page shows the error.
+      return;
     }
     setCues((prev) => prev.filter((item) => item.id !== cue.id));
     setCueDirty((prev) => {
@@ -2613,6 +2705,24 @@ export function MultiTrackEditor({
       return n;
     });
 
+  const [alignState, setAlignState] = useState<"idle" | "running">("idle");
+  const [alignError, setAlignError] = useState<string | null>(null);
+  const alignToScript = useCallback(async () => {
+    if (alignState !== "idle") return;
+    setAlignState("running");
+    setAlignError(null);
+    try {
+      await api.alignToScript(project.id);
+      await onRefresh();
+    } catch (reason) {
+      setAlignError(
+        reason instanceof Error ? reason.message : "Could not align to script",
+      );
+    } finally {
+      setAlignState("idle");
+    }
+  }, [alignState, project.id, onRefresh]);
+
   if (project.stems.length === 0) {
     return <div className="empty-list">Build stems first, then cut them here.</div>;
   }
@@ -2635,24 +2745,6 @@ export function MultiTrackEditor({
   const selCue = selectedCueId != null ? cues.find((cue) => cue.id === selectedCueId) ?? null : null;
   const selCueSpan = selCue != null ? cueSpans.find((item) => item.cue.id === selCue.id) ?? null : null;
   const selCueMissing = selCue != null ? Boolean(cueAudio[selCue.sfx_id]?.missing) : false;
-
-  const [alignState, setAlignState] = useState<"idle" | "running">("idle");
-  const [alignError, setAlignError] = useState<string | null>(null);
-  const alignToScript = useCallback(async () => {
-    if (alignState !== "idle") return;
-    setAlignState("running");
-    setAlignError(null);
-    try {
-      await api.alignToScript(project.id);
-      await onRefresh();
-    } catch (reason) {
-      setAlignError(
-        reason instanceof Error ? reason.message : "Could not align to script",
-      );
-    } finally {
-      setAlignState("idle");
-    }
-  }, [alignState, project.id, onRefresh]);
 
   let lastScene: number | null = null;
 
@@ -2722,8 +2814,26 @@ export function MultiTrackEditor({
             {savingAll || savingCues ? <span className="spinner" /> : <FloppyDisk size={14} />}
             {savingAll || savingCues ? "Saving…" : `Save all (${dirtyCount})`}
           </button>
+          {onExportArdour ? (
+            <button
+              type="button"
+              className="button button-ghost button-sm"
+              disabled={savingAll || savingCues || hasUnsavedEdits || exporting}
+              onClick={onExportArdour}
+              title={
+                hasUnsavedEdits
+                  ? "Save your edits first — the export uses the saved cuts"
+                  : "Write these tracks as a new Ardour 9 session"
+              }
+            >
+              {exporting ? <span className="spinner" /> : <Export size={14} />}
+              {exporting ? "Exporting…" : "Export to Ardour"}
+            </button>
+          ) : null}
         </div>
       </section>
+
+      {exportJob ? <ArdourExportStatus job={exportJob} /> : null}
 
       {alignError ? (
         <div className="render-error" role="alert">
@@ -2819,6 +2929,27 @@ export function MultiTrackEditor({
           <span className="mt-time">
             {playhead.toFixed(1)}s / {total.toFixed(1)}s
           </span>
+          <span className="mt-sep" />
+          <label className="mt-scene-label">
+            Scene
+            <select
+              className="input mt-scene-select"
+              value={scene ?? ""}
+              onChange={(event) => {
+                const value = event.target.value;
+                onSceneChange?.(value === "" ? null : Number(value));
+              }}
+              aria-label="Show one scene on the Cut timeline"
+              title="Filter and zoom the timeline to one scene"
+            >
+              <option value="">All scenes</option>
+              {project.script.scenes.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.id} · {item.heading || `Scene ${item.id}`}
+                </option>
+              ))}
+            </select>
+          </label>
           <span className="mt-sep" />
           <div className="mt-zoom" role="group" aria-label="Timeline zoom">
             <button

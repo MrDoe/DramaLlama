@@ -140,6 +140,11 @@ function slimPersona(item) {
   };
 }
 
+function pickPersona(data) {
+  if (!data || typeof data !== "object") return null;
+  return data.persona ?? data.personas?.[0] ?? (data.id ? data : null);
+}
+
 function personaList(data) {
   if (Array.isArray(data)) return data;
   if (Array.isArray(data?.personas)) return data.personas;
@@ -281,6 +286,35 @@ async function main() {
         }
       }
 
+      // Create a voice persona from an existing Suno song/track clip.
+      if (req.method === "POST" && url.pathname === "/personas") {
+        try {
+          const body = await readBody(req);
+          const name = String(body?.name || "").trim();
+          const clipIds = Array.isArray(body?.clip_ids)
+            ? body.clip_ids.map((id) => String(id).trim()).filter(Boolean)
+            : [];
+          if (!name || clipIds.length === 0) {
+            return send(res, 400, { ok: false, error: "name and clip_ids are required" });
+          }
+          const result = await callTool("create_persona", {
+            name,
+            clip_ids: clipIds,
+            description: String(body?.description || ""),
+            is_voice_recording: true,
+          });
+          const persona = pickPersona(result.data);
+          if (!persona) throw new Error("Suno returned no persona");
+          return send(res, 200, {
+            ok: true,
+            // A persona created from a song is a voice persona by construction.
+            persona: { ...slimPersona(persona), persona_model: "voice_persona" },
+          });
+        } catch (error) {
+          return send(res, 502, { ok: false, error: error.message });
+        }
+      }
+
       // Streamable mp3 preview of a voice: downloads (+decrypts when needed)
       // via the existing tool into a temp dir, transcodes on the fly, and
       // deletes everything. Nothing is persisted. Firefox cannot demux Suno's
@@ -378,6 +412,30 @@ async function main() {
           if (stemsOnly) args.stems_only = true;
           const result = await callTool("list_library", args);
           const clips = extractClips(result.data).map(slimClip).slice(0, limit);
+          return send(res, 200, { ok: true, clips });
+        } catch (error) {
+          return send(res, 502, { ok: false, error: error.message });
+        }
+      }
+
+      // Full-library title search for the Drama Llama import picker: Suno's
+      // own search over the user's songs, so tracks older than the newest
+      // ~100 feed pages can be found by name. `list_library` only walks the
+      // feed newest-first; this goes through /api/search/ instead.
+      if (req.method === "GET" && url.pathname === "/search") {
+        const query = (
+          url.searchParams.get("q") ||
+          url.searchParams.get("query") ||
+          ""
+        ).trim();
+        if (!query) return send(res, 400, { ok: false, error: "q required" });
+        const limit = Math.max(
+          1,
+          Math.min(100, Number(url.searchParams.get("limit")) || 100),
+        );
+        try {
+          const result = await callTool("search_songs", { query, limit });
+          const clips = extractClips(result.data).map(slimClip);
           return send(res, 200, { ok: true, clips });
         } catch (error) {
           return send(res, 502, { ok: false, error: error.message });

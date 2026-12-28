@@ -225,7 +225,7 @@ def _handle_uninstall(args: argparse.Namespace, as_json: bool) -> int:
 
 def _handle_state(args: argparse.Namespace) -> int:
     prefix = resolve_prefix(args.prefix)
-    state = load_state(prefix)
+    state = load_state(prefix, strict=True)
     if state is None:
         print(f"No Drama Llama install found at {prefix}", file=sys.stderr)
         return 1

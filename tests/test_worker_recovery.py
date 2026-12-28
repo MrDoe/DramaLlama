@@ -20,10 +20,10 @@ OLD = "2020-01-01T00:00:00+00:00"
 
 def _orphan(queue: JobQueue, job_type: str = "slow") -> str:
     """A claimed job whose worker has stopped breathing."""
-    job = queue.enqueue(job_type, {})
+    job = queue.enqueue(job_type, {}, max_attempts=2)
     claimed = queue.claim("dead-worker")
     assert claimed is not None and claimed.id == job.id
-    queue.progress(job.id, 0.4, "halfway")
+    queue.progress(job.id, 0.4, "halfway", lease_token=claimed.lease_token)
     with sqlite3.connect(queue.db_path) as handle:
         handle.execute("UPDATE jobs SET heartbeat_at = ? WHERE id = ?", (OLD, job.id))
         handle.commit()
